@@ -25,10 +25,12 @@ import {
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ResolvedConfig } from '../types.ts'
 import { tierSnapshot } from '../engine/tier.ts'
+import { sourceProducerName } from '../events.ts'
 
 /** Tool-call blocks inside one assistant message. */
 export interface ToolCallFacts {
@@ -81,7 +83,7 @@ export function toolNameIndex(session: Session): ToolNameIndex {
   const byCallId = new Map<string, string>()
   const callSeqByCallId = new Map<string, number>()
   for (const seq of session.surface.nodes) {
-    const event = session.events[seq]
+    const event = session.snapshotEvents()[seq]
     if (event?.type !== 'assistant/message') continue
     for (const call of toolCallsOf(event.data.message.content)) {
       byCallId.set(call.callId, call.name)
@@ -104,11 +106,15 @@ export function isProtectedNode(
   seq: number,
   config: ResolvedConfig,
 ): boolean {
-  const event = session.events[seq]
+  const event = session.snapshotEvents()[seq]
   if (event === undefined) return true
+  // The surface head holds the durable system prompt: core allows it to be
+  // rewritten only by a `system/message` over exactly that node, so a user
+  // checkpoint must never replace it.
+  if (event.type === 'system/message' && session.surface.nodes[0] === seq) return true
   switch (event.type) {
     case 'user/message': {
-      const source = event.data.source as { kind: string; plugin?: string }
+      const source = event.data.source as { kind: string }
       if (source.kind === 'user') {
         if (config.protection.protectUserMessages) return true
         if (config.protection.protectFirstUserMessage && seq === firstUserMessageSeq(session)) {
@@ -116,11 +122,14 @@ export function isProtectedNode(
         }
         return false
       }
-      if (source.kind === 'plugin') {
-        // `protectedSources` is honored for every plugin-injected message,
-        // including this plugin's own nudges, notices, and restored
-        // transcripts; none of them is force-protected by default.
-        return config.protection.protectedSources.includes(source.plugin ?? '')
+      // `protectedSources` is honored for every producer-injected message,
+      // including this plugin's own nudges, notices, and restored
+      // transcripts; none of them is force-protected by default. Core-owned
+      // sources (compaction checkpoints, system prompt) are not producers and
+      // are never matched here.
+      const producer = sourceProducerName(source)
+      if (producer !== undefined) {
+        return config.protection.protectedSources.includes(producer)
       }
       return false
     }
@@ -152,7 +161,7 @@ export function firstUserMessageSeq(session: Session): number | undefined {
   }
   let seq: number | undefined
   for (const candidate of session.surface.nodes) {
-    const event = session.events[candidate]
+    const event = session.snapshotEvents()[candidate]
     if (event?.type === 'user/message'
       && (event.data.source as { kind: string }).kind === 'user') {
       seq = candidate
@@ -175,8 +184,8 @@ export interface ValidatedRange {
 /** Validate one inclusive surface-position span without committing anything. */
 export function validateSurfaceRange(session: Session, start: number, end: number): ValidatedRange {
   const nodes = session.surface.nodes
-  const startIdx = nodes.indexOf(start)
-  const endIdx = nodes.indexOf(end)
+  const startIdx = nodes.indexOf(SessionSeq(start))
+  const endIdx = nodes.indexOf(SessionSeq(end))
   if (startIdx === -1) throw new Error(`start seq ${start} is not on the current surface`)
   if (endIdx === -1) throw new Error(`end seq ${end} is not on the current surface`)
   if (startIdx > endIdx) {
@@ -214,8 +223,8 @@ export function nearestBalancedRange(
   end: number,
 ): { start: number; end: number } | null {
   const nodes = session.surface.nodes
-  let startIdx = nodes.indexOf(start)
-  let endIdx = nodes.indexOf(end)
+  let startIdx = nodes.indexOf(SessionSeq(start))
+  let endIdx = nodes.indexOf(SessionSeq(end))
   if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) return null
 
   // Walk outward until both edges sit on balanced cuts. Each step moves one
@@ -297,7 +306,7 @@ export function checkpointViews(session: Session): Array<{
   }> = []
   for (const seq of session.surface.nodes) {
     if (tiers.kindBySeq.get(seq) !== 'checkpoint') continue
-    const event = session.events[seq]
+    const event = session.snapshotEvents()[seq]
     if (event?.type !== 'user/message') continue
     const source = event.data.source as MessageSource & { compactionId?: string }
     if (source.compactionId === undefined || !isCompactCheckpointSource(source)) continue

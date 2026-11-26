@@ -9,8 +9,10 @@ import Include from '@deepseek-ai/cordis-plugin-include'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import CommandRuntime from '@deepseek-ai/dsh-commands'
 import { InvariantRegistry } from '@deepseek-ai/dsh-invariants'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { AgenticCompactionEngine } from '../src/engine/engine.ts'
@@ -39,13 +41,15 @@ async function loadYaml(lines: readonly string[]): Promise<Context> {
   const modules = new Map<string, unknown>([
     ['@deepseek-ai/dsh-llm', LlmRuntime],
     ['@deepseek-ai/dsh-session', SessionStore],
+    ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
     ['@deepseek-ai/dsh-token-meter', TokenMeter],
     ['@deepseek-ai/dsh-system-prompt', SystemPrompt],
     ['@deepseek-ai/dsh-tools', ToolRuntime],
+    ['@deepseek-ai/dsh-commands', CommandRuntime],
     ['@deepseek-ai/dsh-invariants', InvariantRegistry],
     ['@deepseek-ai/dsh-compaction-tool-result-pruner', ToolResultPruner],
-    ['dsh-asc', pluginEntry],
-    ['dsh-asc/invariant', invariantCompanion],
+    ['@internetnutzer/dsh-asc', pluginEntry],
+    ['@internetnutzer/dsh-asc/invariant', invariantCompanion],
   ])
   context.loader.internal = {
     version: 'v2',
@@ -63,27 +67,29 @@ async function loadYaml(lines: readonly string[]): Promise<Context> {
 }
 
 describe('real Loader composition', () => {
-  it('mounts the engine, the five tools, and the invariant companion', async () => {
+  it('mounts the engine, the six tools, and the invariant companion', async () => {
     const loaded = await loadYaml([
       "- name: '@deepseek-ai/dsh-llm'",
       "- name: '@deepseek-ai/dsh-session'",
+      "- name: '@deepseek-ai/dsh-session-projection'",
       "- name: '@deepseek-ai/dsh-token-meter'",
       "- name: '@deepseek-ai/dsh-system-prompt'",
       "- name: '@deepseek-ai/dsh-tools'",
+      "- name: '@deepseek-ai/dsh-commands'",
       "- name: '@deepseek-ai/dsh-invariants'",
       "- name: '@deepseek-ai/dsh-compaction-tool-result-pruner'",
       "  config:",
       "    thresholdChars: 20000",
       "    headChars: 5000",
       "    tailChars: 100",
-      "- name: 'dsh-asc'",
+      "- name: '@internetnutzer/dsh-asc'",
       '  config:',
       '    auto: false',
       '    nudge:',
       '      maxRatio: 0.75',
       "    tiers:",
       "      maxTier: 2",
-      "- name: 'dsh-asc/invariant'",
+      "- name: '@internetnutzer/dsh-asc/invariant'",
     ])
 
     const unloaded = [...loaded.loader.entries()]
@@ -102,6 +108,7 @@ describe('real Loader composition', () => {
       'context_compress',
       'context_decompress',
       'context_recap',
+      'context_retrieve',
       'context_search',
       'context_status',
     ])
@@ -119,9 +126,11 @@ describe('real Loader composition', () => {
     context = new Context()
     await context.plugin(LlmRuntime)
     await context.plugin(SessionStore)
+    await context.plugin(SessionProjectionRegistry)
     await context.plugin(TokenMeter)
     await context.plugin(SystemPrompt)
     await context.plugin(ToolRuntime)
+    await context.plugin(CommandRuntime)
     await context.plugin(InvariantRegistry)
     await expect(context.plugin(pluginEntry, {
       bogus: true,
@@ -132,14 +141,16 @@ describe('real Loader composition', () => {
     const loaded = await loadYaml([
       "- name: '@deepseek-ai/dsh-llm'",
       "- name: '@deepseek-ai/dsh-session'",
+      "- name: '@deepseek-ai/dsh-session-projection'",
       "- name: '@deepseek-ai/dsh-token-meter'",
       "- name: '@deepseek-ai/dsh-system-prompt'",
       "- name: '@deepseek-ai/dsh-tools'",
+      "- name: '@deepseek-ai/dsh-commands'",
       "- name: '@deepseek-ai/dsh-invariants'",
-      "- name: 'dsh-asc'",
+      "- name: '@internetnutzer/dsh-asc'",
       '  config:',
       '    auto: false',
-      "- name: 'dsh-asc/invariant'",
+      "- name: '@internetnutzer/dsh-asc/invariant'",
     ])
     const unloaded = [...loaded.loader.entries()]
       .filter(entry => entry.fiber === undefined && !entry.disabled)
@@ -152,11 +163,13 @@ describe('real Loader composition', () => {
     const loaded = await loadYaml([
       "- name: '@deepseek-ai/dsh-llm'",
       "- name: '@deepseek-ai/dsh-session'",
+      "- name: '@deepseek-ai/dsh-session-projection'",
       "- name: '@deepseek-ai/dsh-token-meter'",
       "- name: '@deepseek-ai/dsh-system-prompt'",
       "- name: '@deepseek-ai/dsh-tools'",
+      "- name: '@deepseek-ai/dsh-commands'",
       "- name: '@deepseek-ai/dsh-invariants'",
-      "- name: 'dsh-asc'",
+      "- name: '@internetnutzer/dsh-asc'",
       '  config:',
       '    auto: false',
     ])
@@ -167,7 +180,7 @@ describe('real Loader composition', () => {
 
     // Find and dispose the plugin's fiber: registration is an effect.
     const fiber = [...loaded.loader.entries()]
-      .find(entry => entry.options.name === 'dsh-asc')?.fiber
+      .find(entry => entry.options.name === '@internetnutzer/dsh-asc')?.fiber
     expect(fiber).toBeDefined()
     await fiber!.dispose()
 

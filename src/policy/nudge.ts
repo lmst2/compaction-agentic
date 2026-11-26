@@ -8,9 +8,9 @@
  * out-of-tree plugin events (the persistence layer refuses unknown event
  * types); a fresh process re-establishes the baseline before nudging again,
  * so a restart can never double-fire. Every nudge itself is a durable
- * `user/message` with source `{ kind: 'plugin', plugin: 'dsh-asc',
- * purpose: 'nudge' }`, so "model-visible ⟺ logged" holds and the cost of
- * guidance is measurable from the log.
+ * `user/message` with source `{ kind: 'plugin:dsh-asc', purpose: 'nudge' }`,
+ * so "model-visible ⟺ logged" holds and the cost of guidance is measurable
+ * from the log.
  *
  * Baseline semantics: a nudge resets its own cadence; a compression resets
  * the baseline of the tier it CONSUMED (a tier-2 checkpoint reduces the
@@ -20,7 +20,8 @@
  * @module dsh-asc/nudge
  */
 
-import { toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction'
+import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import type { ResolvedConfig, RecommendedRange } from '../types.ts'
@@ -119,6 +120,32 @@ export interface NudgeInput {
   readonly contextWindow: number | undefined
   /** Transient per-session nudge state. */
   readonly state: NudgeState
+  /**
+   * The routed model's resolved `thresholdRatio` (its `modelPolicies`
+   * override, else the global value); scales the pressure band. Omitted
+   * means the global value, i.e. the configured band unchanged.
+   */
+  readonly thresholdRatio?: number
+}
+
+/**
+ * The pressure band for one route. `nudge.minRatio`/`nudge.maxRatio` are
+ * calibrated against the global `thresholdRatio` (both default to 0.8, the
+ * high-pressure mark); a model policy with its own `thresholdRatio` moves
+ * the band proportionally, so a route whose effective capacity differs from
+ * the default (e.g. twice the usable share of its window) is nudged at the
+ * same relative pressure. Ratios are capped at the full window.
+ * @param config - resolved policy.
+ * @param thresholdRatio - the route's resolved threshold ratio.
+ * @returns the band as fractions of the route's context window.
+ */
+export function pressureBand(
+  config: ResolvedConfig,
+  thresholdRatio: number = config.thresholdRatio,
+): { minRatio: number; maxRatio: number } {
+  const scale = thresholdRatio / config.thresholdRatio
+  const maxRatio = Math.min(1, config.nudge.maxRatio * scale)
+  return { minRatio: Math.min(maxRatio, config.nudge.minRatio * scale), maxRatio }
 }
 
 /** One nudge decision. */
@@ -146,6 +173,7 @@ export interface NudgeDecision {
  */
 export function decideNudge(input: NudgeInput): NudgeDecision {
   const { session, measurement, config, contextWindow, state } = input
+  const band = pressureBand(config, input.thresholdRatio)
   const nudge = config.nudge
   const tiers = config.tiers
   if (!nudge.enabled) return none()
@@ -155,8 +183,8 @@ export function decideNudge(input: NudgeInput): NudgeDecision {
   const baseline = state.lastBaselineTokens
   const growth = Math.max(0, total - baseline)
   const hasWindow = contextWindow !== undefined && contextWindow > 0
-  const overMax = hasWindow && total >= contextWindow * nudge.maxRatio
-  const overMin = hasWindow && total >= contextWindow * nudge.minRatio
+  const overMax = hasWindow && total >= contextWindow * band.maxRatio
+  const overMin = hasWindow && total >= contextWindow * band.minRatio
 
   // Over-max pressure keeps its own cadence: the window itself is the
   // threshold, so a step counter plus the frequency gate is enough.
@@ -164,7 +192,7 @@ export function decideNudge(input: NudgeInput): NudgeDecision {
     return {
       kind: 'pressure',
       reason: `context ${percent(total, contextWindow)}% is at or above the max ratio `
-        + `${Math.round(nudge.maxRatio * 100)}%`,
+        + `${Math.round(band.maxRatio * 100)}%`,
       growth,
       recommendations: recommendRanges(session, measurement, config),
     }
@@ -243,7 +271,7 @@ export function nodesSinceLastUser(session: Session): number {
   let lastUserIdx = -1
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     // oxlint-disable-next-line typescript/no-non-null-assertion -- index is in bounds
-    const event = session.events[nodes[index]!]
+    const event = session.snapshotEvents()[nodes[index]!]
     if (event?.type === 'user/message'
       && (event.data.source as { kind: string }).kind === 'user') {
       lastUserIdx = index
@@ -255,12 +283,13 @@ export function nodesSinceLastUser(session: Session): number {
 }
 
 /**
- * Build up to three recommended ranges: the head-history span and the two
- * largest eligible tool results, in priority order and pairwise
- * non-overlapping so the model can batch them in one context_compress call.
- * Every returned range is pre-validated (balanced edges, no protected node,
- * outside the recent tail, below the tier cap) so a model acting on one
- * against the same surface cannot hit a commit-time rejection.
+ * Build up to five recommended ranges: the oldest compressible history spans
+ * (up to three, resuming past protected nodes) and the two largest eligible
+ * tool results, in priority order and pairwise non-overlapping so the model
+ * can batch them in one context_compress call. Every returned range is
+ * pre-validated (balanced edges, no protected node, outside the recent tail,
+ * below the tier cap) so a model acting on one against the same surface
+ * cannot hit a commit-time rejection.
  * @param session - session owning the surface.
  * @param measurement - current measurement.
  * @param config - resolved policy.
@@ -271,9 +300,7 @@ export function recommendRanges(
   measurement: TokenMeasurement,
   config: ResolvedConfig,
 ): RecommendedRange[] {
-  const candidates: RecommendedRangeCandidate[] = []
-  const head = recommendHeadRange(session, measurement, config)
-  if (head !== null) candidates.push(head)
+  const candidates: RecommendedRangeCandidate[] = recommendHeadRanges(session, measurement, config)
   for (const big of recommendBigToolResults(session, measurement, config, 2)) {
     candidates.push(big)
   }
@@ -324,8 +351,8 @@ function commitReadyRange(
   if (rangeIneligibility(session, expandedSelection, config) !== undefined) {
     return null
   }
-  const startPosition = nodes.indexOf(expanded.start)
-  const endPosition = nodes.indexOf(expanded.end)
+  const startPosition = nodes.indexOf(SessionSeq(expanded.start))
+  const endPosition = nodes.indexOf(SessionSeq(expanded.end))
   if (startPosition === -1 || endPosition === -1) return null
   // Price exactly the extended span: from the expanded start node through
   // the expanded end node, NOT from the surface head — accumulating from
@@ -367,19 +394,15 @@ export function recommendTierRanges(
 ): RecommendedRangeCandidate[] {
   const snap = tierSnapshot(session)
   const recommendations: RecommendedRangeCandidate[] = []
+  // A run is a maximal span of consecutive unprotected `tier` checkpoints;
+  // the node that breaks it (another tier or a protected checkpoint) is
+  // never part of the run, so the range stays eligible and runs never overlap.
   let runStartIdx = -1
+  let runEndIdx = -1
   let runTokens = 0
   const flush = (): void => {
     if (runStartIdx === -1) return
     const startSeq = measurement.nodes[runStartIdx]?.seq
-    let runEndIdx = runStartIdx
-    for (let index = runStartIdx; index < measurement.nodes.length; index += 1) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion -- index is in bounds
-      const node = measurement.nodes[index]!
-      if ((snap.tierBySeq.get(node.seq) ?? 0) !== tier) break
-      runEndIdx = index
-      runTokens += node.tokens
-    }
     const endSeq = measurement.nodes[runEndIdx]?.seq
     if (startSeq !== undefined && endSeq !== undefined) {
       recommendations.push({
@@ -401,6 +424,8 @@ export function recommendTierRanges(
     const isTarget = (snap.tierBySeq.get(node.seq) ?? 0) === tier
     if (isTarget && !isProtectedNode(session, node.seq, config)) {
       if (runStartIdx === -1) runStartIdx = index
+      runEndIdx = index
+      runTokens += node.tokens
     } else {
       flush()
     }
@@ -409,16 +434,31 @@ export function recommendTierRanges(
   return recommendations.slice(0, 3)
 }
 
-/** The head-history range bounded by the recent-tail budget. */
-function recommendHeadRange(
+/** How many oldest-first history spans one recommendation list offers. */
+const HEAD_RANGE_LIMIT = 3
+
+/**
+ * The oldest compressible history spans in surface order.
+ *
+ * A protected node or tier-capped checkpoint splits the head scan into
+ * separate runs instead of ending it: one early protected node (the first
+ * user prompt is protected by default) must cost one span, not every older
+ * span behind it. Each run is trimmed inward to balanced tool-pair cuts and
+ * priced over exactly its own nodes.
+ * @param session - session owning the surface.
+ * @param measurement - current measurement.
+ * @param config - resolved policy.
+ * @returns up to `HEAD_RANGE_LIMIT` candidates, oldest first.
+ */
+function recommendHeadRanges(
   session: Session,
   measurement: TokenMeasurement,
   config: ResolvedConfig,
-): RecommendedRangeCandidate | null {
+): RecommendedRangeCandidate[] {
   const nodes = session.surface.nodes
-  if (nodes.length === 0) return null
+  if (nodes.length === 0) return []
   const tailBoundary = nodes.length - config.protection.retainRecentMessages
-  if (tailBoundary <= 0) return null
+  if (tailBoundary <= 0) return []
   const protectedSeqs = new Set(
     nodes.filter(seq => isProtectedNode(session, seq, config)),
   )
@@ -426,35 +466,46 @@ function recommendHeadRange(
   for (const seq of nodes) {
     if ((tiers.tierBySeq.get(seq) ?? 0) >= config.tiers.maxTier) protectedSeqs.add(seq)
   }
-  // Start after any leading protected nodes (e.g. a protected first prompt).
-  let startIdx = 0
-  while (startIdx < tailBoundary && protectedSeqs.has(nodes[startIdx]!)) startIdx += 1
-  if (startIdx >= tailBoundary) return null
-  let endIdx = tailBoundary - 1
-  while (endIdx >= startIdx) {
-    const spanProtected = nodes.slice(startIdx, endIdx + 1).some(seq => protectedSeqs.has(seq))
-    if (!spanProtected && toolPairingBalancedAfter(session, nodes[endIdx]!)) break
-    endIdx -= 1
+
+  const recommendations: RecommendedRangeCandidate[] = []
+  let runStart = -1
+  const flush = (runEnd: number): void => {
+    const firstIdx = runStart
+    runStart = -1
+    if (firstIdx === -1) return
+    let startIdx = firstIdx
+    let endIdx = runEnd
+    // The run edges can split a tool turn only when protection fell between
+    // the call and its result; trim inward to the nearest balanced cuts.
+    while (startIdx <= endIdx && !toolPairingBalancedBefore(session, nodes[startIdx]!)) startIdx += 1
+    while (endIdx >= startIdx && !toolPairingBalancedAfter(session, nodes[endIdx]!)) endIdx -= 1
+    if (startIdx > endIdx) return
+    // measurement.nodes is positional and parallel to the surface.
+    let tokens = 0
+    for (let index = startIdx; index <= endIdx; index += 1) {
+      tokens += measurement.nodes[index]?.tokens ?? 0
+    }
+    if (tokens <= 0) return
+    recommendations.push({
+      startSeq: nodes[startIdx]!,
+      endSeq: nodes[endIdx]!,
+      startPosition: startIdx,
+      endPosition: endIdx,
+      tokens,
+      kind: 'history',
+      reason: 'older conversation history',
+    })
   }
-  if (endIdx < startIdx) return null
-  // Price exactly the recommended span, not the surface prefix before it.
-  let tokens = 0
-  let counting = false
-  for (const node of measurement.nodes) {
-    if (node.seq === nodes[startIdx]!) counting = true
-    if (!counting) continue
-    tokens += node.tokens
-    if (node.seq === nodes[endIdx]!) break
+  for (let index = 0; index < tailBoundary; index += 1) {
+    const seq = nodes[index]!
+    if (protectedSeqs.has(seq)) {
+      flush(index - 1)
+      continue
+    }
+    if (runStart === -1) runStart = index
   }
-  return {
-    startSeq: nodes[startIdx]!,
-    endSeq: nodes[endIdx]!,
-    startPosition: startIdx,
-    endPosition: endIdx,
-    tokens,
-    kind: 'history',
-    reason: 'older conversation history',
-  }
+  flush(tailBoundary - 1)
+  return recommendations.slice(0, HEAD_RANGE_LIMIT)
 }
 
 /** The largest eligible single-node tool results. */
@@ -513,9 +564,10 @@ export function buildNudgeText(input: {
       lines.push('If older spans are no longer needed verbatim, consider compressing them with context_compress.')
     }
   } else if (decision.kind === 'tier') {
-    const rule = decision.tier === 3
-      ? 'TIER 3 CONDENSATION'
-      : 'TIER 2 DISTILLATION'
+    // Tiers above 3 repeat the condensation pattern (see the doctrine).
+    const rule = decision.tier === 2
+      ? 'TIER 2 DISTILLATION'
+      : 'TIER 3 CONDENSATION'
     lines.push(
       `Tier-${decision.tier! - 1} summaries have accumulated. Distill them into a Tier-${decision.tier} `
       + `checkpoint with context_compress using the ${rule} rules from the context-management doctrine.`,

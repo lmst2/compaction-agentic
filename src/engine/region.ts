@@ -15,7 +15,7 @@
  * @module dsh-asc/region
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import {
   CompactionId,
@@ -29,9 +29,11 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, TokenUsage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeter, TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { QualityReport, ResolvedConfig } from '../types.ts'
 import { eventForSeq, rangeIneligibility, validateSurfaceRange } from '../policy/protected.ts'
+import { blockText, serializeMessages } from '../utils/text.ts'
 import { tierSnapshot } from './tier.ts'
 
 /** Tag wrapping the structured summary inside the landed checkpoint node. */
@@ -61,7 +63,12 @@ export type SummarySource =
     model: string
     /** Optional per-range topic label, persisted with the summary. */
     topic?: string
-    /** Quality-gate outcome, when the gate ran. */
+    /**
+     * Quality-gate outcome, when the gate ran. Persisted as extra provenance
+     * fields on the checkpoint message source (the bracket's replacement
+     * event) — the durable per-fold record a deployment reads its own
+     * per-signal scores from.
+     */
     quality?: QualityReport
   }
   | {
@@ -75,6 +82,13 @@ export type SummarySource =
     rawOutput?: ContentBlock[]
     /** Provider-reported usage for the summarization request. */
     usage?: TokenUsage
+    /**
+     * Quality-gate outcome measured at commit time. Record-only: the
+     * fallback is the last-resort path and never blocks on it, but its
+     * checkpoint source carries the same per-signal metrics as a
+     * model-written fold, so the corpus can see fallback quality at all.
+     */
+    quality?: QualityReport
   }
 
 /** Transaction options. */
@@ -167,38 +181,31 @@ export function selectCompactableRange(
     if (accumulated >= retainTokens) break
   }
 
+  const isProtected = (index: number): boolean => (
+    // oxlint-disable-next-line typescript/no-non-null-assertion -- callers pass in-bounds indices
+    protectedSeqs !== undefined && protectedSeqs.has(surfaceNodes[index]!)
+  )
+
   // Start after any leading protected nodes.
   let startIdx = 0
-  while (startIdx < keepFromIdx
-    && protectedSeqs !== undefined
-    && protectedSeqs.has(surfaceNodes[startIdx]!)) {
-    startIdx += 1
-  }
+  while (startIdx < keepFromIdx && isProtected(startIdx)) startIdx += 1
   if (startIdx >= keepFromIdx) return null
 
-  // Walk the end back until the span is protected-free and the trailing cut
-  // is balanced.
-  let endIdx = keepFromIdx - 1
-  while (endIdx >= startIdx) {
-    const spanProtected = protectedSeqs !== undefined
-      && surfaceNodes.slice(startIdx, endIdx + 1).some(seq => protectedSeqs.has(seq))
-    if (!spanProtected && toolPairingBalancedAfter(session, surfaceNodes[endIdx]!)) break
-    endIdx -= 1
-  }
+  // The span must stay protected-free, so it ends before the first protected
+  // node after its start; then walk the end back to a balanced trailing cut.
+  let firstProtectedIdx = startIdx
+  while (firstProtectedIdx < keepFromIdx && !isProtected(firstProtectedIdx)) firstProtectedIdx += 1
+  let endIdx = firstProtectedIdx - 1
+  while (endIdx >= startIdx && !toolPairingBalancedAfter(session, surfaceNodes[endIdx]!)) endIdx -= 1
   if (endIdx < startIdx) return null
 
   // Advance the start past unbalanced leading cuts (a cut before a
-  // tool/result whose call precedes the span); re-check the span afterwards.
+  // tool/result whose call precedes the span). The span only shrinks from
+  // the left, so it stays protected-free.
   while (startIdx <= endIdx && !toolPairingBalancedBefore(session, surfaceNodes[startIdx]!)) {
     startIdx += 1
   }
   if (startIdx > endIdx) return null
-  while (endIdx >= startIdx
-    && protectedSeqs !== undefined
-    && surfaceNodes.slice(startIdx, endIdx + 1).some(seq => protectedSeqs.has(seq))) {
-    endIdx -= 1
-  }
-  if (endIdx < startIdx) return null
 
   // oxlint-disable-next-line typescript/no-non-null-assertion -- indices validated above
   return { start: surfaceNodes[startIdx]!, end: surfaceNodes[endIdx]! }
@@ -240,7 +247,7 @@ export async function commitSurfaceCompaction(
       throw new Error(eligibilityMessage(ineligibility))
     }
   }
-  const entryState = inspectCompactionEntryState(session.events)
+  const entryState = inspectCompactionEntryState(session.snapshotEvents())
   assertCompactionInactive(entryState.unmatchedCompactionStart, entryState.latestEndSeedSeq)
 
   let owner: number | null
@@ -272,7 +279,7 @@ export async function commitSurfaceCompaction(
 
   try {
     const prepared = prepareCompaction(dependencies, session, selection)
-    const framed = frameCheckpoint(dependencies, prepared, source, compactionId, options.sourceCommandId)
+    const framed = frameCheckpoint(dependencies, session, prepared, source, compactionId, options.sourceCommandId)
     assertStable(dependencies, session, prepared, options.stability)
     stage = 'commit'
     const pending = commitBody(session, startEvent, prepared, source, framed.message, framed.framedTokenCount)
@@ -380,9 +387,36 @@ function modelSummaryBlocks(source: Extract<SummarySource, { kind: 'model' }>): 
   ]
 }
 
+/**
+ * Stable offline identity of one fold: sha256 over the shadowed seq numbers
+ * and the rendered shadowed region, truncated to 24 hex chars (this repo's
+ * content-hash idiom). Invariant: the fingerprint derives ONLY from in-fold
+ * content and session-absolute seq numbers — never from the session id,
+ * timestamps, or the per-commit random `compactionId` — so the same
+ * conversation replayed or resumed under a different session key yields the
+ * same fingerprint, and offline analysers can dedupe identical folds across
+ * keys without heuristics. Metadata only: no runtime path branches on it.
+ * @param session - session holding the shadowed events.
+ * @param shadowedSeqs - the fold's session-absolute shadowed seqs.
+ * @returns the 24-hex fold fingerprint.
+ */
+export function foldFingerprint(
+  session: Session,
+  shadowedSeqs: readonly number[],
+): string {
+  const digest = createHash('sha256')
+  for (const message of regionMessages(session, shadowedSeqs)) {
+    digest.update(serializeMessages([message]))
+    digest.update('\n')
+  }
+  digest.update(`seqs:${shadowedSeqs.join(',')}`)
+  return digest.digest('hex').slice(0, 24)
+}
+
 /** Build the checkpoint message and enforce the shrink invariant. */
 function frameCheckpoint(
   dependencies: CommitDependencies,
+  session: Session,
   prepared: ReturnType<typeof prepareCompaction>,
   source: SummarySource,
   compactionId: CompactionResult['compactionId'],
@@ -396,7 +430,20 @@ function frameCheckpoint(
   }
   const checkpointMessage = createUserMessage({
     content: frameSummary(summaryBlocks, compactionId),
-    source: compactCheckpointSource(compactionId, sourceCommandId),
+    // Per-fold provenance rides the checkpoint source: the
+    // `compaction/summary` payload is harness-owned and closed to plugin
+    // fields, while message sources are this repo's log channel (nudge,
+    // decompress). The replacement event inside the bracket is therefore the
+    // durable per-fold record — the fold fingerprint (dedup invariant: same
+    // fold content under any session key hashes identically) and the quality
+    // report when the gate ran.
+    source: Object.freeze({
+      ...compactCheckpointSource(compactionId, sourceCommandId),
+      fingerprint: foldFingerprint(session, prepared.selection.shadowedSeqs),
+      ...source.quality !== undefined
+        ? { quality: source.quality }
+        : {},
+    }),
   })
   const framedTokenCount = dependencies.meter.estimateMessage(checkpointMessage)
   if (framedTokenCount >= prepared.shadowedTokenCount) {
@@ -457,8 +504,8 @@ function commitBody(
       : { sourceCommandId: startEvent.data.sourceCommandId },
     summary: summaryBlocks,
     ...callProvenance,
-    shadowedRange: { start, end },
-    shadowedSeqs: [...shadowedSeqs],
+    shadowedRange: { start: SessionSeq(start), end: SessionSeq(end) },
+    shadowedSeqs: shadowedSeqs.map(SessionSeq),
     shadowedTokenCount,
     provider: source.provider,
     model: source.model,
@@ -466,8 +513,8 @@ function commitBody(
     ...source.kind === 'llm' && source.usage !== undefined ? { usage: source.usage } : {},
   })
   session.append('user/message', checkpointMessage, {
-    surfaceOp: { op: 'replace', start, end },
-    sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...shadowedSeqs],
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(start), endSeq: SessionSeq(end) },
+    sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...shadowedSeqs.map(SessionSeq)],
   })
 
   const tier = 1 + shadowedTiers.reduce((max, value) => Math.max(max, value), 0)
@@ -481,8 +528,8 @@ function commitBody(
     startSeq: startEvent.seq,
     summarySeq: summaryEvent.seq,
     summary: summaryBlocks,
-    shadowedRange: { start, end },
-    shadowedSeqs: [...shadowedSeqs],
+    shadowedRange: { start: SessionSeq(start), end: SessionSeq(end) },
+    shadowedSeqs: shadowedSeqs.map(SessionSeq),
     shadowedTokenCount,
     summaryTokenCount,
     tier,
@@ -572,8 +619,25 @@ export function inspectCompactionEntryState(events: readonly SessionEvent[]): Co
 
 /** Replay the shadowed region into model-visible messages, in surface order. */
 export function regionMessages(session: Session, shadowedSeqs: readonly number[]): Message[] {
-  const events = session.events
+  const events = session.snapshotEvents()
   return shadowedSeqs
     .map(seq => session.deriveEventMessage(eventForSeq(events, seq)))
     .filter((message): message is Message => message !== null)
+}
+
+/**
+ * The system prompt in force before `beforeSeq`: the latest non-empty
+ * `system/message` event below that seq (empty later nodes are dormant per
+ * the surface contract, and the head node may only be rewritten by another
+ * `system/message`). Replayed from the log — the durable source of truth —
+ * because `EpochHeader` no longer carries the prompt as of core `0.1.5`.
+ */
+export function sessionSystemPrompt(session: Session, beforeSeq?: number): string | undefined {
+  let prompt: string | undefined
+  for (const event of session.snapshotEvents()) {
+    if (beforeSeq !== undefined && event.seq >= beforeSeq) break
+    if (event.type !== 'system/message' || event.data.message.content.length === 0) continue
+    prompt = event.data.message.content.map(blockText).join('\n')
+  }
+  return prompt
 }

@@ -18,65 +18,18 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { DecompressTarget, ResolvedConfig } from '../types.ts'
 import { checkpointViews, eventForSeq } from '../policy/protected.ts'
 import { tierSnapshot } from './tier.ts'
 import { serializeMessages, textPreview } from '../utils/text.ts'
+import { restoredSource } from '../events.ts'
 
-/** The plugin name used in nudge message sources. */
-export const PLUGIN_NAME = 'dsh-asc'
-
-const NUDGE_SOURCE = Object.freeze({ kind: 'plugin', plugin: PLUGIN_NAME, purpose: 'nudge' } as const)
-
-/** Message provenance carried by an injected nudge. */
-export type NudgeSource = typeof NUDGE_SOURCE
-
-/**
- * Create nudge provenance for an injected guidance message.
- * @returns immutable nudge source.
- */
-export function nudgeSource(): NudgeSource {
-  return NUDGE_SOURCE
-}
-
-const OVERFLOW_NOTICE_SOURCE = Object.freeze({
-  kind: 'plugin',
-  plugin: PLUGIN_NAME,
-  purpose: 'overflow-notice',
-} as const)
-
-/** Message provenance carried by an automatic-compaction notice. */
-export type OverflowNoticeSource = typeof OVERFLOW_NOTICE_SOURCE
-
-/**
- * Create provenance for the visible notice that follows a fallback
- * compaction (overflow recovery or manual compaction), so the model knows
- * history was replaced without its explicit choice.
- * @returns immutable notice source.
- */
-export function overflowNoticeSource(): OverflowNoticeSource {
-  return OVERFLOW_NOTICE_SOURCE
-}
-
-const RESTORED_SOURCE = Object.freeze({
-  kind: 'plugin',
-  plugin: PLUGIN_NAME,
-  op: 'decompress',
-} as const)
-
-/** Message provenance carried by an in-place restored transcript. */
-export type RestoredSource = typeof RESTORED_SOURCE & { readonly compactionId: CompactionId }
-
-/**
- * Create provenance for a restored transcript committed back into the
- * surface, marking it as plugin-restored content (not a fresh user prompt).
- * @param compactionId - the checkpoint whose content was restored.
- * @returns immutable restored source.
- */
-export function restoredSource(compactionId: CompactionId): RestoredSource {
-  return Object.freeze({ ...RESTORED_SOURCE, compactionId })
-}
+// Message provenance is producer-owned and declared once, in ../events.ts.
+// These re-exports keep this module's historical import surface.
+export { PLUGIN_NAME, nudgeSource, overflowNoticeSource, restoredSource } from '../events.ts'
+export type { NudgeSource, OverflowNoticeSource, RestoredSource } from '../events.ts'
 
 /** The preview length included in tool results. */
 export const RESTORE_PREVIEW_CHARS = 500
@@ -144,8 +97,8 @@ export function resolveRestoreTargets(
 
   if (range !== undefined) {
     const nodes = session.surface.nodes
-    const startIdx = nodes.indexOf(range.startSeq)
-    const endIdx = nodes.indexOf(range.endSeq)
+    const startIdx = nodes.indexOf(SessionSeq(range.startSeq))
+    const endIdx = nodes.indexOf(SessionSeq(range.endSeq))
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
       throw new Error(
         `range ${range.startSeq}..${range.endSeq} is not a valid surface span `
@@ -154,7 +107,7 @@ export function resolveRestoreTargets(
     }
     const targets: RestoreTarget[] = []
     for (const view of views) {
-      const nodeIdx = nodes.indexOf(view.seq)
+      const nodeIdx = nodes.indexOf(SessionSeq(view.seq))
       if (nodeIdx === -1 || nodeIdx < startIdx || nodeIdx > endIdx) continue
       targets.push({
         compactionId: view.compactionId,
@@ -187,7 +140,7 @@ export function expandRestoreSeqs(
   const tiers = tierSnapshot(session)
   const leaves: number[] = []
   const visit = (seq: number): void => {
-    const event = session.events[seq]
+    const event = session.snapshotEvents()[seq]
     const isCheckpoint = event?.type === 'user/message'
       && isCompactCheckpointSource(event.data.source)
     if (isCheckpoint && full) {
@@ -229,7 +182,7 @@ export function buildRestoredContent(
   message: ReturnType<typeof createUserMessage>
 } {
   const leaves = expandRestoreSeqs(session, target.shadowedSeqs, full)
-  const events = session.events
+  const events = session.snapshotEvents()
   const messages: Message[] = []
   for (const seq of leaves) {
     const message = session.deriveEventMessage(eventForSeq(events, seq))
@@ -286,6 +239,12 @@ export function restoreTargets(
       skipped.push(`${target.compactionId} (no restorable message content)`)
       continue
     }
+    // A checkpoint that left the surface restores nothing, so it must not
+    // consume restore budget that a later target could use.
+    if (!session.surface.nodes.includes(SessionSeq(target.checkpointSeq))) {
+      skipped.push(`${target.compactionId} (checkpoint seq ${target.checkpointSeq} is no longer on the surface)`)
+      continue
+    }
     if (budgetUsed + tokens > config.decompress.maxTokens) {
       skipped.push(
         `${target.compactionId} (${tokens} tokens; combined ${budgetUsed + tokens} exceeds `
@@ -297,14 +256,9 @@ export function restoreTargets(
     // Commit the restored transcript back into the surface at the
     // checkpoint's own position. The checkpoint node is shadowed by the
     // restored content, exactly as if the compression had been undone.
-    const checkpointIdx = session.surface.nodes.indexOf(target.checkpointSeq)
-    if (checkpointIdx === -1) {
-      skipped.push(`${target.compactionId} (checkpoint seq ${target.checkpointSeq} is no longer on the surface)`)
-      continue
-    }
     session.append('user/message', message, {
-      surfaceOp: { op: 'replace', start: target.checkpointSeq, end: target.checkpointSeq },
-      sourceEventSeqs: [target.checkpointSeq, ...restoredSeqs],
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(target.checkpointSeq), endSeq: SessionSeq(target.checkpointSeq) },
+      sourceEventSeqs: [SessionSeq(target.checkpointSeq), ...restoredSeqs.map(SessionSeq)],
     })
     restored.push({
       compactionId: target.compactionId,

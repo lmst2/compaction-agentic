@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { CallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session } from '@deepseek-ai/dsh-session'
 import { AgenticCompactionEngine, CompressRejectedError } from '../src/engine/engine.ts'
 import { registerContextTools } from '../src/tools/tools.ts'
 import { resolveConfig } from '../src/config.ts'
 import { validateSurfaceRange, rangeIneligibility, checkpointViews } from '../src/policy/protected.ts'
 import { createContext, conversationSession, closedSession, agentOf, eventOf, MODEL } from './helpers.ts'
+import type { ModelAgenticPolicyConfig } from '../src/types.ts'
+import { PLUGIN_SOURCE_KIND } from '../src/events.ts'
 
 const SUMMARY = 'consolidated checkpoint preserving file paths, decisions, commands, and the pending next step in full detail'
 /** Short enough to be strictly smaller than any shadowed tool result. */
@@ -85,6 +87,24 @@ describe('AgenticCompactionEngine.compressByModel', () => {
     expect(result.failures[1]!.reason).toContain('non-empty')
   })
 
+  it('reports a commit-time failure at the entry index of the request', async () => {
+    const { engine } = engineWith()
+    const session = conversationSession(4)
+    const agent = agentOf(session)
+    const nodes = [...session.surface.nodes]
+    const selection = validateSurfaceRange(session, nodes[0]!, nodes[Math.floor(nodes.length / 2)]!)
+    // Entry 0 fails validation; entries 1 and 2 both validate against the
+    // same surface, but entry 2 fails at commit because entry 1 already
+    // shadowed its span.
+    const result = await engine.compressByModel(agent, [
+      { startSeq: 9999, endSeq: 9998, summary: SUMMARY },
+      { startSeq: selection.start, endSeq: selection.end, summary: SUMMARY },
+      { startSeq: selection.start, endSeq: selection.end, summary: SUMMARY },
+    ])
+    expect(result.compressed).toHaveLength(1)
+    expect(result.failures.map(failure => failure.index)).toEqual([0, 2])
+  })
+
   it('returns the per-range topic label with a committed checkpoint', async () => {
     const { engine } = engineWith()
     const session = conversationSession(4)
@@ -101,7 +121,7 @@ describe('AgenticCompactionEngine.compressByModel', () => {
     expect(result.compressed[0]!.topic).toBe('auth decisions')
     // The topic is durable: it is part of the summary event and therefore
     // visible to recap/search, not just echoed by this call.
-    const summaryEvent = session.events.find(event => event.type === 'compaction/summary') as
+    const summaryEvent = session.snapshotEvents().find(event => event.type === 'compaction/summary') as
       | { data: { summary: Array<{ text?: string }> } }
       | undefined
     expect(summaryEvent?.data.summary.map(block => block.text ?? '').join('\n'))
@@ -151,6 +171,24 @@ describe('AgenticCompactionEngine.compressByModel', () => {
     expect(retried.compressed).toHaveLength(1)
     // The acknowledged commit still records the rejected gate outcome.
     expect(retried.compressed[0]!.quality?.passed).toBe(false)
+
+    // When the original carried frequent 3+ digit values and the summary
+    // dropped them, the rejection detail names the fragment-free reading
+    // so the retry knows exactly what to restore (issue #3).
+    const numericSession = conversationSession(
+      4,
+      'ticket 12345 12345 67890 67890 build '.repeat(3).trim(),
+    )
+    const numericAgent = agentOf(numericSession)
+    const numericNodes = [...numericSession.surface.nodes]
+    const numericSelection = validateSurfaceRange(
+      numericSession,
+      numericNodes[0]!,
+      numericNodes[Math.floor(numericNodes.length / 2)]!,
+    )
+    await expect(engine.compressByModel(numericAgent, [
+      { startSeq: numericSelection.start, endSeq: numericSelection.end, summary: 'x' },
+    ])).rejects.toThrow(/long numeric recall 0\.00/)
     expect(retried.compressed[0]!.quality?.blocking).toBe(true)
   })
 
@@ -301,8 +339,8 @@ describe('AgenticCompactionEngine auto tool-pair expansion', () => {
     const agent = agentOf(session)
     // The assistant message carrying the tool call precedes the result.
     const nodes = [...session.surface.nodes]
-    const callNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'assistant/message')
-    const resultNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'tool/result')
+    const callNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'assistant/message')
+    const resultNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'tool/result')
     expect(callNodeIdx).toBeGreaterThanOrEqual(0)
     expect(resultNodeIdx).toBeGreaterThan(callNodeIdx)
     // Request ONLY the tool result: the balanced span must pull in the call.
@@ -326,10 +364,10 @@ describe('AgenticCompactionEngine auto tool-pair expansion', () => {
     const session = toolTurnSession(2)
     const agent = agentOf(session)
     const nodes = [...session.surface.nodes]
-    const callNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'assistant/message')
+    const callNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'assistant/message')
     const resultNodeIdxs = nodes
       .map((seq, index) => ({ seq, index }))
-      .filter(({ seq }) => session.events[seq]?.type === 'tool/result')
+      .filter(({ seq }) => session.snapshotEvents()[seq]?.type === 'tool/result')
     expect(resultNodeIdxs.length).toBe(2)
     // Request only the assistant message; both results must be included.
     const result = await engine.compressByModel(agent, [{
@@ -351,8 +389,8 @@ describe('AgenticCompactionEngine auto tool-pair expansion', () => {
     const session = toolTurnSession(1)
     const agent = agentOf(session)
     const nodes = [...session.surface.nodes]
-    const callNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'assistant/message')
-    const resultNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'tool/result')
+    const callNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'assistant/message')
+    const resultNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'tool/result')
     // The complete turn is already balanced: no expansion is reported.
     const result = await engine.compressByModel(agent, [{
       startSeq: nodes[callNodeIdx]!,
@@ -368,7 +406,7 @@ describe('AgenticCompactionEngine auto tool-pair expansion', () => {
     const session = toolTurnSession(1)
     const agent = agentOf(session)
     const nodes = [...session.surface.nodes]
-    const resultNodeIdx = nodes.findLastIndex(seq => session.events[seq]?.type === 'tool/result')
+    const resultNodeIdx = nodes.findLastIndex(seq => session.snapshotEvents()[seq]?.type === 'tool/result')
     const result = await engine.compressByModel(agent, [{
       startSeq: nodes[resultNodeIdx]!,
       endSeq: nodes[resultNodeIdx]!,
@@ -397,8 +435,9 @@ function toolTurnSession(results = 1): Session {
     source: { kind: 'user' },
   }), { surfaceOp: 'append' })
   session.append('step/start', { turn, step: 1 })
-  const calls = Array.from({ length: results }, (_, index) => CallId(`call-${index}`))
+  const calls = Array.from({ length: results }, (_, index) => ToolCallId(`call-${index}`))
   session.append('assistant/message', {
+    stream: [],
     turn,
     step: 1,
     message: createAssistantMessage({
@@ -420,7 +459,7 @@ function toolTurnSession(results = 1): Session {
       step: 1,
       message: createToolResultMessage({
         callId,
-        content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text: `result ${callId} `.repeat(500) }] }],
+        content: [{ type: 'text', text: `result ${callId} `.repeat(500) }],
         isError: false,
       }),
     }, { surfaceOp: 'append' })
@@ -451,7 +490,7 @@ describe('AgenticCompactionEngine.decompressByModel', () => {
     expect(result.restored[0]!.content).toBe('')
     expect(session.surface.nodes).not.toContain(view.seq)
     const restoredSeq = session.surface.nodes.find(seq => {
-      const event = session.events[seq]
+      const event = session.snapshotEvents()[seq]
       return event?.type === 'user/message'
         && (event.data.source as { op?: string }).op === 'decompress'
     })
@@ -535,7 +574,7 @@ describe('AgenticCompactionEngine.decompressByModel', () => {
     expect(session.surface.nodes).not.toContain(view.seq)
     // The restored node carries the original content and the restored source.
     const restoredSeq = session.surface.nodes.find(seq => {
-      const event = session.events[seq]
+      const event = session.snapshotEvents()[seq]
       return event?.type === 'user/message'
         && (event.data.source as { op?: string }).op === 'decompress'
     })
@@ -595,6 +634,41 @@ describe('AgenticCompactionEngine.decompressByModel', () => {
     expect(writes[0]!.path).toBe('/tmp/restore.txt')
     expect(writes[0]!.content.length).toBeGreaterThan(0)
     // The checkpoint stays compressed: NOT replaced in place.
+    expect(session.surface.nodes).toContain(view.seq)
+  })
+
+  it('writes a toFile restore over the in-place budget, resolving against the session cwd', async () => {
+    // A written transcript never enters the context window: the restore
+    // budget only gates in-place restores, so toFile still handles a
+    // restore too large to bring back in place.
+    const { ctx, engine } = engineWith({ decompress: { maxTokens: 10 } })
+    const resolves: Array<{ path: string; cwd?: string }> = []
+    ctx.provide('workingDirectory', { get: () => '/work/project' } as never)
+    ctx.provide('fs', {
+      resolve: async (path: string, opts?: { cwd?: string }) => {
+        resolves.push({ path, ...opts?.cwd === undefined ? {} : { cwd: opts.cwd } })
+        return { path, displayPath: `/work/project/${path}` }
+      },
+      writeText: async () => ({ version: 1 }),
+    } as never)
+    const session = conversationSession(2)
+    const agent = agentOf(session)
+    const nodes = [...session.surface.nodes]
+    await engine.compressByModel(agent, [{
+      startSeq: nodes[0]!,
+      endSeq: nodes[0]!,
+      summary: 'tiny',
+    }])
+    const view = checkpointViews(session)[0]!
+    const result = await engine.decompressByModel(agent, {
+      compactionIds: [view.compactionId],
+      toFile: 'restore.txt',
+    })
+    expect(result.skipped).toEqual([])
+    expect(result.restored).toHaveLength(1)
+    expect(result.restored[0]!.restoredTokens).toBeGreaterThan(10)
+    expect(result.restored[0]!.path).toBe('/work/project/restore.txt')
+    expect(resolves).toEqual([{ path: 'restore.txt', cwd: '/work/project' }])
     expect(session.surface.nodes).toContain(view.seq)
   })
 
@@ -831,22 +905,50 @@ describe('AgenticCompactionEngine automatic behavior', () => {
     // First observation: baseline only, no nudge message.
     const first = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
     expect(first).toBeNull()
-    expect(session.events.some(event => event.type === 'user/message'
+    expect(session.snapshotEvents().some(event => event.type === 'user/message'
       && (event.data.source as { purpose?: string }).purpose === 'nudge')).toBe(false)
     // Grow the surface so total exceeds 10% of the window and nudge fires.
     for (let i = 0; i < 30; i += 1) {
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: `more context ${i} `.repeat(40) }],
-        source: { kind: 'plugin', plugin: 'other' },
+        source: { kind: 'plugin:other' },
       }), { surfaceOp: 'append' })
     }
     const second = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
     expect(second).toBeNull()
-    const nudgeIdx = session.events.findIndex(event => event.type === 'user/message'
+    const nudgeIdx = session.snapshotEvents().findIndex(event => event.type === 'user/message'
       && (event.data.source as { purpose?: string }).purpose === 'nudge')
     expect(nudgeIdx).toBeGreaterThanOrEqual(0)
-    const nudgeMessage = eventOf(session.events, nudgeIdx, 'user/message')
-    expect((nudgeMessage.data.content as { text: string }[])[0]!.text).toContain('[context-management]')
+    const nudgeMessage = eventOf(session.snapshotEvents(), nudgeIdx, 'user/message')
+    expect((nudgeMessage.data.content as readonly { text: string }[])[0]!.text).toContain('[context-management]')
+  })
+
+  it('moves the pressure band by the routed model policy thresholdRatio', async () => {
+    // The band is calibrated against the global thresholdRatio (0.8); a
+    // route whose policy sets 0.008 is nudged at 1% of the band's ratios.
+    const nudged = async (modelPolicies?: ModelAgenticPolicyConfig[]): Promise<boolean> => {
+      const ctx = createContext(100_000)
+      const engine = new AgenticCompactionEngine(ctx, {
+        nudge: { minRatio: 0.5, maxRatio: 0.9, frequency: 1 },
+        protection: { retainRecentMessages: 0 },
+        ...modelPolicies === undefined ? {} : { modelPolicies },
+      })
+      const session = conversationSession(2)
+      const agent = agentOf(session)
+      await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
+      for (let i = 0; i < 30; i += 1) {
+        session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: `more context ${i} `.repeat(40) }],
+          source: { kind: 'plugin:other' },
+        }), { surfaceOp: 'append' })
+      }
+      await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
+      return session.snapshotEvents().some(event => event.type === 'user/message'
+        && (event.data.source as { purpose?: string }).purpose === 'nudge')
+    }
+    expect(await nudged()).toBe(false)
+    expect(await nudged([{ provider: MODEL, model: MODEL, thresholdRatio: 0.008, retainTokens: 1 }])).toBe(true)
+    expect(await nudged([{ provider: 'other', model: MODEL, thresholdRatio: 0.008, retainTokens: 1 }])).toBe(false)
   })
 
   it('compacts automatically on context overflow through the fallback summarizer', async () => {
@@ -859,15 +961,15 @@ describe('AgenticCompactionEngine automatic behavior', () => {
     expect(session.surface.nodes.length).toBeLessThan(before)
     // The fallback authorship is recoverable from the upstream summary
     // event's llmStreamCall flag.
-    const summaryIdx = session.events.findIndex(event => event.type === 'compaction/summary')
-    const summary = eventOf(session.events, summaryIdx, 'compaction/summary')
+    const summaryIdx = session.snapshotEvents().findIndex(event => event.type === 'compaction/summary')
+    const summary = eventOf(session.snapshotEvents(), summaryIdx, 'compaction/summary')
     expect(summary.data.llmStreamCall).toBe(true)
     expect(summary.data.shadowedSeqs.length).toBeGreaterThan(0)
     expect(result!.shadowedSeqs.length).toBeGreaterThan(0)
     // The model is told the automatic compaction happened: a durable notice
     // names the replaced range and how to restore it.
-    const notice = session.events.find(event => event.type === 'user/message'
-      && (event.data.source as { kind: string }).kind === 'plugin'
+    const notice = session.snapshotEvents().find(event => event.type === 'user/message'
+      && (event.data.source as { kind: string }).kind === PLUGIN_SOURCE_KIND
       && (event.data.source as { purpose?: string }).purpose === 'overflow-notice')
     expect(notice).toBeDefined()
     const text = (notice as unknown as { data: { content: Array<{ text: string }> } }).data.content
@@ -928,6 +1030,36 @@ describe('AgenticCompactionEngine automatic behavior', () => {
     expect(result.shadowedSeqs).toHaveLength(2)
   })
 
+  it('measures the fallback summary and records it with the bracket', async () => {
+    const { engine } = engineWith()
+    // Numeric-heavy original + a stub fallback summary with no digits: the
+    // gate must measure the miss (record-only, never a block).
+    const session = conversationSession(
+      4,
+      'ticket 12345 12345 67890 67890 build '.repeat(30).trim(),
+    )
+    const agent = agentOf(session)
+    const nodes = [...session.surface.nodes]
+    const result = await engine.compactRegion(nodes[0]!, nodes[1]!, agent) as import('../src/engine/region.ts').CommitResult
+    expect(result.author).toBe('fallback')
+    // The measured report rides the checkpoint source like a model fold.
+    const replacement = session.snapshotEvents().find(event => event.type === 'user/message'
+      && (event.data.source as { kind?: string }).kind === 'compact-checkpoint') as
+      | { data: { source: { quality?: { passed: boolean, metrics?: Record<string, number> } } } }
+      | undefined
+    expect(replacement?.data.source.quality?.passed).toBe(false)
+    expect(replacement?.data.source.quality?.metrics?.top20LongNumericRecall).toBe(0)
+    // The overflow notice names the failed floors so the model can restate
+    // the values the summary dropped.
+    const notice = session.snapshotEvents().find(event => event.type === 'user/message'
+      && (event.data.source as { kind: string }).kind === PLUGIN_SOURCE_KIND
+      && (event.data.source as { purpose?: string }).purpose === 'overflow-notice')
+    const noticeText = (notice as unknown as { data: { content: Array<{ text: string }> } })
+      .data.content.map(block => block.text).join(' ')
+    expect(noticeText).toContain('Summary quality measured below floors')
+    expect(noticeText).toContain('restate essential values')
+  })
+
   it('compactNow requires an idle agent and commits standalone brackets', async () => {
     const { ctx, engine } = engineWith({ retainTokens: 1 })
     const session = closedSession(3)
@@ -943,7 +1075,7 @@ describe('AgenticCompactionEngine automatic behavior', () => {
     const result = await engine.compactNow(agent as never, new AbortController().signal)
     expect(taskRan).toBe(true)
     expect(result).not.toBeNull()
-    const events = session.events
+    const events = session.snapshotEvents()
     expect(events.some(event => event.type === 'compaction/start' && event.data.turn === null)).toBe(true)
     expect(events.some(event => event.type === 'compaction/end' && event.data.turn === null)).toBe(true)
   })

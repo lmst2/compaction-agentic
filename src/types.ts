@@ -8,7 +8,14 @@ import type { CompactionId } from '@deepseek-ai/dsh-compaction'
 
 /** Policy fields shared by the default policy and exact model overrides. */
 export interface CompactionPolicyFields {
-  /** High-pressure reference fraction of the model's context window; scales the fallback retention budget. Defaults to `0.8`. */
+  /**
+   * High-pressure mark as a fraction of the model's context window. The
+   * nudge band is calibrated against the global value; a model policy's
+   * own value scales that route's band proportionally. The retention budget
+   * must stay below it. It never triggers compaction by itself: the
+   * fallback runs only on provider overflow or manual compaction.
+   * Defaults to `0.8`.
+   */
   thresholdRatio?: number
   /** Recent context retained as a fraction of the model's window. Defaults to `0.16`. */
   retainRatio?: number
@@ -28,9 +35,9 @@ export interface ModelAgenticPolicyConfig extends CompactionPolicyFields {
 export interface NudgeConfig {
   /** Master switch for automatic nudge injection. Defaults to `true`. */
   enabled?: boolean
-  /** Below this fraction of the window, no nudges fire. Defaults to `0.45`. */
+  /** Below this fraction of the window, no nudges fire; scaled per route by its `thresholdRatio`. Defaults to `0.45`. */
   minRatio?: number
-  /** Above this fraction, strong nudges fire every `frequency` steps. Defaults to `0.8`. */
+  /** Above this fraction, pressure nudges fire every `frequency` steps; scaled per route like `minRatio`. Defaults to `0.8`. */
   maxRatio?: number
   /** Token growth since the last nudge required to nudge again. Defaults to `50000`. */
   growthTokens?: number
@@ -66,6 +73,13 @@ export interface QualityGateConfig {
   layer2MaxRougeF1?: number
   /** L2: fail when top-20 keyword recall is below this (AND with ROUGE-1 F1). Defaults to `0.20`. */
   layer2MaxTop20Recall?: number
+  /**
+   * L2: fail when top-20 numeric-literal recall is below this (AND with
+   * ROUGE-1 F1 and keyword recall). Exact values are what folding drops
+   * while word overlap stays passable, so numbers get their own signal.
+   * Defaults to `0.20`.
+   */
+  layer2MaxNumericRecall?: number
   /**
    * L1 length floor for tier >= 2 distillation summaries. Distillation
    * rules intentionally drop process detail, so the tier-1 floor does not
@@ -133,6 +147,39 @@ export interface CompressToolConfig {
   autoExpandToolPairs?: boolean
 }
 
+/**
+ * Post-execute reversible tool-result projection: oversized tool results are
+ * compressed content-aware BEFORE they enter a model request, while the
+ * original stays durable as a shadowed session-log event retrievable through
+ * `context_retrieve`. A separate optional service — never part of
+ * `ctx.compaction`; the overflow-only pruner remains the fallback.
+ */
+export interface ProjectionConfig {
+  /** Master switch; `false` never mounts the projection service. Defaults to `true`. */
+  enabled?: boolean
+  /** Metered token ceiling per text block; blocks above it are projected. Defaults to `1000`. */
+  thresholdTokens?: number
+  /** Tool names whose results are never projected (the six `context_*` tools never are). Defaults to `[]`. */
+  excludeTools?: string[]
+  /**
+   * Content families whose structured reducer is skipped; such blocks still
+   * get the meter-priced head/tail slice. One of `json`, `diff`, `code`,
+   * `test`, `search`, `log`, `cli-output`. Defaults to `['code']`.
+   */
+  disabledReducers?: Array<'json' | 'diff' | 'code' | 'test' | 'search' | 'log' | 'cli-output'>
+}
+
+/**
+ * Session-log analytics: derived usage counters and regret signals over
+ * committed compaction events. Read-only observations — never new state.
+ */
+export interface AnalyticsConfig {
+  /** Master switch; `false` disables the `asc-stats` command registration. Defaults to `true`. */
+  enabled?: boolean
+  /** Seq window for post-fold decompress regret classification. Defaults to `200`. */
+  regretSeqWindow?: number
+}
+
 /** Complete agentic compaction configuration. */
 export interface AgenticCompactionConfig extends CompactionPolicyFields {
   /** Exact provider/model overrides; duplicate targets fail plugin load. */
@@ -153,6 +200,10 @@ export interface AgenticCompactionConfig extends CompactionPolicyFields {
   protection?: ProtectionConfig
   /** Decompression budget. */
   decompress?: DecompressConfig
+  /** Post-execute reversible tool-result projection. */
+  projection?: ProjectionConfig
+  /** Session-log analytics (usage counters, regret signals, `asc-stats`). */
+  analytics?: AnalyticsConfig
 }
 
 /** Exactly one validated retention form. */
@@ -175,6 +226,8 @@ export interface ResolvedConfig {
   readonly fallback: Required<FallbackConfig>
   readonly protection: Required<ProtectionConfig>
   readonly decompress: Required<DecompressConfig>
+  readonly projection: Required<ProjectionConfig>
+  readonly analytics: Required<AnalyticsConfig>
 }
 
 /** One model-chosen compression range with its model-written summary. */
@@ -233,12 +286,15 @@ export interface ModelCompressResult {
 
 /** Quality-gate report for one summary. */
 export interface QualityReport {
-  readonly gate: 'rouge-recall-v1'
+  readonly gate: 'rouge-recall-v2'
   readonly passed: boolean
   readonly blocking: boolean
   readonly layer: 1 | 2 | 'pass'
   readonly note?: string
-  /** Measured values that failed the gate, when the summary was rejected. */
+  /**
+   * Measured per-signal values, recorded on every evaluation (passing and
+   * rejected) so a deployment can derive its own floors from its corpus.
+   */
   readonly metrics?: QualityMetrics
 }
 
@@ -252,6 +308,10 @@ export interface QualityMetrics {
   readonly rouge1F1: number
   /** Top-20 keyword recall of the summary against the original. */
   readonly top20Recall: number
+  /** Top-20 numeric-literal recall of the summary against the original. */
+  readonly numericRecall: number
+  /** Top-20 recall over 3+ digit numerics: the per-fold value-survival reading. */
+  readonly top20LongNumericRecall: number
   /** L1: minimum summary length in characters. */
   readonly layer1MinChars: number
   /** L1: minimum retention percent. */
@@ -260,6 +320,8 @@ export interface QualityMetrics {
   readonly layer2MaxRougeF1: number
   /** L2: top-20 keyword recall floor. */
   readonly layer2MaxTop20Recall: number
+  /** L2: top-20 numeric-literal recall floor. */
+  readonly layer2MaxNumericRecall: number
 }
 
 /** One decompression target resolved from the log. */

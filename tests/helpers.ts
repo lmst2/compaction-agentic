@@ -6,16 +6,27 @@ import { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter,
   LlmRuntime,
+  ToolCallId,
   createAssistantMessage,
+  createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 
 export const MODEL = 'test-model'
 export const SIGNAL: AbortSignal = new AbortController().signal
+
+// A stand-in for another out-of-tree producer: `MessageSourceMap` is
+// merge-extensible, so every producer owns its own `kind`.
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'plugin:other': { readonly kind: 'plugin:other' }
+  }
+}
 
 let sessionCounter = 0
 
@@ -23,6 +34,7 @@ let sessionCounter = 0
 export function createContext(contextWindow = 100_000, summaryText = ''): Context {
   const ctx = new Context()
   void new LlmRuntime(ctx)
+  void new SessionProjectionRegistry(ctx)
   void new TokenMeter(ctx)
   ctx.llm.registerAdapter([MODEL], new FakeAdapter(contextWindow, summaryText))
   return ctx
@@ -77,6 +89,7 @@ export function conversationSession(
       session.append('request/context', { provider: MODEL, model: MODEL, contextWindow: 100_000 })
     }
     session.append('assistant/message', {
+      stream: [],
       turn,
       step: 1,
       message: createAssistantMessage({
@@ -109,6 +122,7 @@ export function closedSession(turns = 3, text = 'fixture content '.repeat(30).tr
       })
     }
     session.append('assistant/message', {
+      stream: [],
       turn,
       step: 1,
       message: createAssistantMessage({
@@ -139,4 +153,45 @@ export function eventOf<T extends import('@deepseek-ai/dsh-session').SessionEven
   }
   // The caller asserted the discriminant; tests deliberately read exact payloads.
   return event as import('@deepseek-ai/dsh-session').SessionEvent<T>
+}
+
+/**
+ * Append one `tool/call` + `tool/result` pair for a `context_*` tool with a
+ * JSON `arguments` string and an optional tool result message. Analytics
+ * fixtures build retrieval/decompress histories from these pairs.
+ */
+export function appendContextToolPair(
+  session: Session,
+  name: string,
+  argumentsJson: string,
+  result?: { content?: string[]; isError?: boolean },
+): number {
+  const seq = session.seq
+  const turn = 1 + countTurns(session)
+  session.append('tool/call', {
+    turn,
+    step: 1,
+    callId: ToolCallId(`call-${sessionCounter++}`),
+    name,
+    arguments: argumentsJson,
+  })
+  session.append('tool/result', {
+    turn,
+    step: 1,
+    message: createToolResultMessage({
+      callId: ToolCallId(`call-${sessionCounter - 1}`),
+      content: (result?.content ?? ['{}']).map(text => ({ type: 'text', text })),
+      isError: result?.isError ?? false,
+    }),
+  }, { surfaceOp: 'append' })
+  return seq
+}
+
+/** Count closed turns in a session log (analytics fixtures need turn numbers). */
+function countTurns(session: Session): number {
+  let turns = 0
+  for (const event of session.snapshotEvents()) {
+    if (event.type === 'turn/start') turns = Math.max(turns, event.data.turn)
+  }
+  return turns
 }

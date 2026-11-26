@@ -14,11 +14,15 @@
 #     disabled: true
 #
 # Optional rows to add in the profile layer:
-#   - id: session-query-sqlite          (context_search full-text backend)
-#   - id: dsh-asc-invariant             (runtime invariant companion)
+#   - id: session-query-sqlite          (context_search full-text backend; the
+#                                        DSH base bundle ships this row with
+#                                        openAt: never, which turns search off:
+#                                        override it with openAt: first-search)
+#   - id: dsh-asc-invariant             (runtime invariant companion; DSH <= 0.2.0,
+#                                        whose base bundle ships the invariants service)
 - insert:
     - id: dsh-asc
-      name: 'dsh-asc'
+      name: '@internetnutzer/dsh-asc'
       config:
         auto: true
         nudge:
@@ -40,3 +44,10 @@
         decompress:
           maxTokens: 60000
           maxBlocks: 8
+        # Reversible tool-result projection (optional service, independent
+        # of ctx.compaction; disable without touching compaction):
+        #   projection: { enabled: false }  — service not mounted
+        #   projection: { thresholdTokens: 1000 } — per-block token budget
+        projection:
+          enabled: true
+          thresholdTokens: 1000

@@ -20,6 +20,7 @@ describe('resolveConfig', () => {
     expect(config.qualityGate.enabled).toBe(true)
     expect(config.qualityGate.blocking).toBe(true)
     expect(config.qualityGate.layer1MinChars).toBe(200)
+    expect(config.qualityGate.layer2MaxNumericRecall).toBe(0.20)
     expect(config.qualityGate.distillationMinChars).toBe(40)
     expect(config.qualityGate.distillationMinRetentionPct).toBe(0.5)
     expect(config.fallback.enabled).toBe(true)
@@ -27,6 +28,8 @@ describe('resolveConfig', () => {
     expect(config.protection.protectFirstUserMessage).toBe(true)
     expect(config.protection.retainRecentMessages).toBe(20)
     expect(config.protection.protectedTools).toEqual([])
+    expect(config.projection.excludeTools).toEqual([])
+    expect(config.projection.disabledReducers).toEqual(['code'])
     expect(config.decompress.maxTokens).toBe(60000)
     expect(config.decompress.maxBlocks).toBe(8)
   })
@@ -51,6 +54,7 @@ describe('resolveConfig', () => {
     expect(() => resolveConfig({ nudge: { frequency: 0 } })).toThrow('positive integer')
     expect(() => resolveConfig({ nudge: { growthTokens: 0 } })).toThrow('positive integer')
     expect(() => resolveConfig({ nudge: { force: 'loud' } as never })).toThrow('"soft" or "strong"')
+    expect(() => resolveConfig({ qualityGate: { layer2MaxNumericRecall: 1.5 } })).toThrow('must be a number in (0, 1]')
     expect(() => resolveConfig({ decompress: { maxTokens: -1 } })).toThrow('positive integer')
   })
 
@@ -133,6 +137,21 @@ describe('resolveTargetPolicy and resolveCompactSpec', () => {
     expect(other.retainRatio).toBe(0)
   })
 
+  it('does not check a replaced global retainRatio against an override threshold', () => {
+    // The override's retainTokens replaces the inherited 0.16 default ratio,
+    // so a threshold below that ratio is valid for this target.
+    const config = resolveConfig({
+      modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.1, retainTokens: 1000 }],
+    })
+    const policy = resolveTargetPolicy(config, { provider: 'p', model: 'm' })
+    expect(policy.thresholdRatio).toBe(0.1)
+    expect(policy.retainTokens).toBe(1000)
+    // An override that still inherits the ratio is checked against it.
+    expect(() => resolveConfig({
+      modelPolicies: [{ provider: 'p', model: 'm', thresholdRatio: 0.1 }],
+    })).toThrow('must be less than the resolved thresholdRatio')
+  })
+
   it('scales budgets from the context window', () => {
     const spec = resolveCompactSpec({ thresholdRatio: 0.8, retainRatio: 0.16 }, 100_000)
     expect(spec.thresholdTokens).toBe(80_000)
@@ -162,5 +181,20 @@ describe('resolveTargetPolicy and resolveCompactSpec', () => {
       expect(error).not.toBeInstanceOf(TargetPolicyConfigError)
       expect((error as Error).message).toContain('positive integer')
     }
+  })
+})
+
+describe('resolveConfig projection tuning', () => {
+  it('accepts excluded tools and an explicit reducer list', () => {
+    const config = resolveConfig({ projection: { excludeTools: ['read'], disabledReducers: [] } })
+    expect(config.projection.excludeTools).toEqual(['read'])
+    expect(config.projection.disabledReducers).toEqual([])
+  })
+
+  it('rejects unknown reducers and non-string tool names at load', () => {
+    expect(() => resolveConfig({ projection: { disabledReducers: ['text' as never] } }))
+      .toThrow(/unknown reducer "text"/)
+    expect(() => resolveConfig({ projection: { excludeTools: [1 as never] } }))
+      .toThrow(/excludeTools must be an array of strings/)
   })
 })

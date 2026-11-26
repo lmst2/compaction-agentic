@@ -4,8 +4,9 @@
  * @module dsh-asc/config
  */
 
-import { deepFreeze } from '@deepseek-ai/dsh-llm'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import { DEFAULT_DISABLED_REDUCERS, REDUCER_TYPES } from './projection/structured.ts'
 import type {
   AgenticCompactionConfig,
   ModelAgenticPolicyConfig,
@@ -54,6 +55,8 @@ const AGENTIC_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'fallback',
   'protection',
   'decompress',
+  'projection',
+  'analytics',
 ])
 
 const COMPRESS_KEYS: ReadonlySet<string> = new Set(['autoExpandToolPairs'])
@@ -77,6 +80,7 @@ const QUALITY_GATE_KEYS: ReadonlySet<string> = new Set([
   'layer1MinRetentionPct',
   'layer2MaxRougeF1',
   'layer2MaxTop20Recall',
+  'layer2MaxNumericRecall',
   'distillationMinChars',
   'distillationMinRetentionPct',
   'noiseUniqueRatio',
@@ -99,6 +103,10 @@ const PROTECTION_KEYS: ReadonlySet<string> = new Set([
 ])
 
 const DECOMPRESS_KEYS: ReadonlySet<string> = new Set(['maxTokens', 'maxBlocks'])
+
+const PROJECTION_KEYS: ReadonlySet<string> = new Set(['enabled', 'thresholdTokens', 'excludeTools', 'disabledReducers'])
+
+const ANALYTICS_KEYS: ReadonlySet<string> = new Set(['enabled', 'regretSeqWindow'])
 
 /**
  * Resolve and validate the full agentic compaction configuration.
@@ -169,6 +177,7 @@ export function resolveConfig(config: AgenticCompactionConfig = {}): ResolvedCon
       layer1MinRetentionPct: 1.0,
       layer2MaxRougeF1: 0.05,
       layer2MaxTop20Recall: 0.20,
+      layer2MaxNumericRecall: 0.20,
       distillationMinChars: 40,
       distillationMinRetentionPct: 0.5,
       noiseUniqueRatio: 0.02,
@@ -185,6 +194,9 @@ export function resolveConfig(config: AgenticCompactionConfig = {}): ResolvedCon
       }
       if (group.layer2MaxTop20Recall !== undefined) {
         assertRatio(`${name}.layer2MaxTop20Recall`, group.layer2MaxTop20Recall)
+      }
+      if (group.layer2MaxNumericRecall !== undefined) {
+        assertRatio(`${name}.layer2MaxNumericRecall`, group.layer2MaxNumericRecall)
       }
       if (group.distillationMinChars !== undefined) {
         assertNonNegativeInteger(`${name}.distillationMinChars`, group.distillationMinChars)
@@ -250,6 +262,29 @@ export function resolveConfig(config: AgenticCompactionConfig = {}): ResolvedCon
     }
   })
 
+  const projection = resolveGroup(config.projection, PROJECTION_KEYS, 'AgenticCompactionConfig.projection', {
+    enabled: true,
+    thresholdTokens: 1000,
+    excludeTools: [] as string[],
+    disabledReducers: [...DEFAULT_DISABLED_REDUCERS],
+  }, (group, name) => {
+    if (group.enabled !== undefined && typeof group.enabled !== 'boolean') {
+      throw new Error(`${name}.enabled must be a boolean`)
+    }
+    if (group.thresholdTokens !== undefined) {
+      assertPositiveInteger(`${name}.thresholdTokens`, group.thresholdTokens)
+    }
+    assertStringArray(`${name}.excludeTools`, group.excludeTools)
+    assertStringArray(`${name}.disabledReducers`, group.disabledReducers)
+    for (const reducer of group.disabledReducers) {
+      if (!(REDUCER_TYPES as readonly string[]).includes(reducer)) {
+        throw new Error(
+          `${name}.disabledReducers: unknown reducer "${reducer}" (expected one of ${REDUCER_TYPES.join(', ')})`,
+        )
+      }
+    }
+  })
+
   const compress = resolveGroup(config.compress, COMPRESS_KEYS, 'AgenticCompactionConfig.compress', {
     autoExpandToolPairs: true,
   } as const, (group, name) => {
@@ -258,9 +293,26 @@ export function resolveConfig(config: AgenticCompactionConfig = {}): ResolvedCon
     }
   })
 
+  const analytics = resolveGroup(config.analytics, ANALYTICS_KEYS, 'AgenticCompactionConfig.analytics', {
+    enabled: true,
+    regretSeqWindow: 200,
+  } as const, (group, name) => {
+    if (group.enabled !== undefined && typeof group.enabled !== 'boolean') {
+      throw new Error(`${name}.enabled must be a boolean`)
+    }
+    if (group.regretSeqWindow !== undefined) {
+      assertPositiveInteger(`${name}.regretSeqWindow`, group.regretSeqWindow)
+    }
+  })
+
   const modelPolicies = resolveModelPolicies(config.modelPolicies)
   for (const [index, policy] of modelPolicies.entries()) {
-    const policyRetainRatio = policy.retainRatio ?? retention.retainRatio
+    // Mirror resolveTargetPolicy: a policy's own retainTokens replaces the
+    // inherited ratio, so that ratio must not be checked against the
+    // policy's threshold.
+    const policyRetainRatio = policy.retainTokens === undefined
+      ? policy.retainRatio ?? retention.retainRatio
+      : undefined
     validateRatioRetention(
       policy.thresholdRatio ?? thresholdRatio,
       {
@@ -284,6 +336,8 @@ export function resolveConfig(config: AgenticCompactionConfig = {}): ResolvedCon
     fallback,
     protection,
     decompress,
+    projection,
+    analytics,
   })
 }
 

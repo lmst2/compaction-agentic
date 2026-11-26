@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { CallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import {
   commitSurfaceCompaction,
 } from '../src/engine/region.ts'
-import { rangeIneligibility, validateSurfaceRange } from '../src/policy/protected.ts'
+import { isProtectedNode, rangeIneligibility, validateSurfaceRange } from '../src/policy/protected.ts'
 import {
   applyCompressionBaseline,
   applyNudgeBaseline,
@@ -11,11 +12,13 @@ import {
   decideNudge,
   freshNudgeState,
   nodesSinceLastUser,
+  pressureBand,
   recommendRanges,
 } from '../src/policy/nudge.ts'
 import { resolveConfig } from '../src/config.ts'
 import type { NudgeInput } from '../src/policy/nudge.ts'
 import { createContext, conversationSession, MODEL } from './helpers.ts'
+import { nudgeSource } from '../src/events.ts'
 
 function nudgeInput(
   session: import('@deepseek-ai/dsh-session').Session,
@@ -69,7 +72,32 @@ describe('freshNudgeState and baselines', () => {
   })
 })
 
+describe('pressureBand', () => {
+  it('keeps the configured band for the global threshold and scales it per route', () => {
+    const config = resolveConfig({ thresholdRatio: 0.22, retainRatio: 0.05, nudge: { minRatio: 0.185, maxRatio: 0.22 } })
+    expect(pressureBand(config)).toEqual({ minRatio: 0.185, maxRatio: 0.22 })
+    const doubled = pressureBand(config, 0.44)
+    expect(doubled.minRatio).toBeCloseTo(0.37)
+    expect(doubled.maxRatio).toBeCloseTo(0.44)
+    // Capped at the full window.
+    expect(pressureBand(resolveConfig({}), 1).maxRatio).toBe(1)
+  })
+})
+
 describe('decideNudge', () => {
+  it('applies the routed thresholdRatio to the pressure band', () => {
+    const ctx = createContext()
+    const session = conversationSession(2)
+    const config = resolveConfig({ nudge: { frequency: 1 }, protection: { retainRecentMessages: 0 } })
+    const total = ctx.tokenMeter.measure(session).totalTokens
+    const state = { ...applyNudgeBaseline(total, new Map()), stepsSinceBaseline: 1 }
+    // 60% of the window: under the default 80% max ratio, over a route
+    // whose policy halves the threshold (band max 40%).
+    const window = Math.ceil(total / 0.6)
+    expect(decideNudge(nudgeInput(session, ctx, config, window, state)).kind).toBe('none')
+    expect(decideNudge({ ...nudgeInput(session, ctx, config, window, state), thresholdRatio: 0.4 }).kind).toBe('pressure')
+  })
+
   it('stays quiet before the first baseline', () => {
     const ctx = createContext()
     const session = conversationSession(2)
@@ -155,7 +183,7 @@ describe('decideNudge', () => {
     for (let i = 0; i < 20; i += 1) {
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: `injected context ${i}` }],
-        source: { kind: 'plugin', plugin: 'other' },
+        source: { kind: 'plugin:other' },
       }), { surfaceOp: 'append' })
     }
     const config = resolveConfig({
@@ -174,7 +202,7 @@ describe('decideNudge', () => {
     for (let i = 0; i < 20; i += 1) {
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: `injected context ${i}` }],
-        source: { kind: 'plugin', plugin: 'other' },
+        source: { kind: 'plugin:other' },
       }), { surfaceOp: 'append' })
     }
     const config = resolveConfig({
@@ -194,7 +222,7 @@ describe('decideNudge', () => {
     const session = conversationSession(2)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '[context-management] nudge' }],
-      source: { kind: 'plugin', plugin: 'dsh-asc', purpose: 'nudge' },
+      source: nudgeSource(),
     }), { surfaceOp: 'append' })
     // conversationSession(2) = [u1, a1, u2, a2]; the nudge lands after the
     // last user message, so the count is a2 + nudge = 2 — and appending
@@ -202,7 +230,7 @@ describe('decideNudge', () => {
     expect(nodesSinceLastUser(session)).toBe(2)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '[context-management] nudge again' }],
-      source: { kind: 'plugin', plugin: 'dsh-asc', purpose: 'nudge' },
+      source: nudgeSource(),
     }), { surfaceOp: 'append' })
     expect(nodesSinceLastUser(session)).toBe(3)
     // A real user message resets the counter.
@@ -301,9 +329,55 @@ describe('buildNudgeText', () => {
     expect(text).toContain('TIER 3 CONDENSATION')
     expect(text).toContain('context_compress')
   })
+
+  it('tier nudges above tier 3 repeat the condensation rule, as the doctrine says', () => {
+    const text = buildNudgeText({
+      decision: {
+        kind: 'tier' as const,
+        tier: 4,
+        reason: 'tier-3 pile grew',
+        growth: 1000,
+        recommendations: [],
+      },
+      totalTokens: 1000,
+      surfaceTokens: 500,
+      contextWindow: 2000,
+      config: resolveConfig({ tiers: { maxTier: 5 } }),
+    })
+    expect(text).toContain('Distill them into a Tier-4 checkpoint')
+    expect(text).toContain('TIER 3 CONDENSATION')
+    expect(text).not.toContain('TIER 2 DISTILLATION')
+  })
 })
 
 describe('recommendRanges', () => {
+  it('never recommends the head system-prompt node (0.1.5 surface contract)', () => {
+    const ctx = createContext()
+    const session = conversationSession(5)
+    // Core makes the system prompt the surface head node. Mirror that:
+    // rewrite node 0 with a system/message and protect the first user message
+    // right behind it — the regression collapsed the head range to [node 0]
+    // alone, which core rejects at commit time.
+    const head = session.surface.nodes[0]!
+    session.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: createSystemMessage('doctrine'),
+    }, {
+      surfaceOp: { op: 'replace', startSeq: SessionSeq(head), endSeq: SessionSeq(head) },
+      sourceEventSeqs: [SessionSeq(head)],
+    })
+    const config = resolveConfig({
+      protection: { retainRecentMessages: 0, protectFirstUserMessage: true },
+    })
+    const ranges = recommendRanges(session, ctx.tokenMeter.measure(session), config)
+    expect(ranges.length).toBeGreaterThan(0)
+    for (const range of ranges) {
+      expect(range.startSeq).toBeGreaterThan(head)
+      expect(range.endSeq).toBeGreaterThan(head)
+    }
+  })
+
   it('recommends a head range bounded by the recent tail', () => {
     const ctx = createContext()
     const session = conversationSession(5)
@@ -355,6 +429,30 @@ describe('recommendRanges', () => {
     }
   })
 
+  it('resumes the head scan past a protected node instead of stopping there', () => {
+    const ctx = createContext()
+    const session = conversationSession(5)
+    // Every human prompt is protected, so each reply is its own run — the
+    // shape issue #8 reported, where one protected node near the head hid
+    // every older span behind it.
+    const config = resolveConfig({
+      protection: { retainRecentMessages: 0, protectUserMessages: true },
+    })
+    const ranges = recommendRanges(session, ctx.tokenMeter.measure(session), config)
+    const history = ranges.filter(range => range.kind === 'history')
+    expect(history.length).toBeGreaterThan(1)
+    // Oldest first and disjoint: the second span starts after the first,
+    // behind the protected user message that used to end the head scan.
+    expect(history[0]!.startPosition).toBe(1)
+    expect(history[1]!.startPosition).toBe(history[0]!.endPosition + 2)
+    const boundarySeq = session.surface.nodes[history[1]!.startPosition - 1]!
+    expect(isProtectedNode(session, boundarySeq, config)).toBe(true)
+    for (const range of history) {
+      const selection = validateSurfaceRange(session, range.startSeq, range.endSeq)
+      expect(rangeIneligibility(session, selection, config)).toBeUndefined()
+    }
+  })
+
   it('prices each recommendation as exactly its own span, not the surface prefix', () => {
     const ctx = createContext()
     const session = conversationSession(5)
@@ -388,7 +486,7 @@ describe('recommendRanges', () => {
 function toolSession(): ReturnType<typeof conversationSession> {
   const session = conversationSession(2)
   const turn = 3
-  const callId = CallId('call-0')
+  const callId = ToolCallId('call-0')
   session.append('turn/start', { turn })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'inspect' }],
@@ -396,6 +494,7 @@ function toolSession(): ReturnType<typeof conversationSession> {
   }), { surfaceOp: 'append' })
   session.append('step/start', { turn, step: 1 })
   session.append('assistant/message', {
+    stream: [],
     turn,
     step: 1,
     message: createAssistantMessage({
@@ -411,7 +510,7 @@ function toolSession(): ReturnType<typeof conversationSession> {
     step: 1,
     message: createToolResultMessage({
       callId,
-      content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text: 'huge output '.repeat(200) }] }],
+      content: [{ type: 'text', text: 'huge output '.repeat(200) }],
       isError: false,
     }),
   }, { surfaceOp: 'append' })

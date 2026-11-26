@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { CallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { compactCheckpointSource, CompactionId, ManualCompactionError, isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import {
   commitSurfaceCompaction,
@@ -7,8 +7,10 @@ import {
   selectCompactableRange,
   SummaryNotSmallerError,
 } from '../src/engine/region.ts'
+import { Session, SessionId, SessionSeq, snapshotSessionEvent, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { isProtectedNode, toolNameIndex, validateSurfaceRange, rangeIneligibility } from '../src/policy/protected.ts'
 import { resolveConfig } from '../src/config.ts'
+import { nudgeSource, restoredSource } from '../src/events.ts'
 import { createContext, conversationSession, closedSession, eventOf, MODEL } from './helpers.ts'
 
 const SUMMARY = 'consolidated checkpoint preserving file paths, decisions, commands, and the pending next step'
@@ -38,7 +40,7 @@ describe('commitSurfaceCompaction', () => {
     expect(result.shadowedTokenCount).toBeGreaterThan(0)
     expect(result.summaryTokenCount).toBeLessThan(result.shadowedTokenCount)
 
-    const events = session.events
+    const events = session.snapshotEvents()
     const start = eventOf(events, result.startSeq, 'compaction/start')
     const summary = eventOf(events, result.summarySeq, 'compaction/summary')
     const end = eventOf(events, result.endSeq, 'compaction/end')
@@ -53,7 +55,7 @@ describe('commitSurfaceCompaction', () => {
     const replacement = eventOf(events, result.summarySeq + 1, 'user/message')
     expect(isCompactCheckpointSource(replacement.data.source)).toBe(true)
     expect(replacement.data.source).toMatchObject({ compactionId: result.compactionId })
-    expect(replacement.surfaceOp).toEqual({ op: 'replace', start: selection.start, end: selection.end })
+    expect(replacement.surfaceOp).toEqual({ op: 'replace', startSeq: SessionSeq(selection.start), endSeq: SessionSeq(selection.end) })
     expect(replacement.sourceEventSeqs).toEqual([
       result.startSeq,
       result.summarySeq,
@@ -83,7 +85,7 @@ describe('commitSurfaceCompaction', () => {
       { owner: 'current-turn', stability: 'whole-surface' },
     )).rejects.toThrow(SummaryNotSmallerError)
     // The failed attempt closed its bracket with an error record.
-    const events = session.events
+    const events = session.snapshotEvents()
     expect(events.at(-1)!.type).toBe('compaction/end')
     expect((events.at(-1)! as { data: { error?: string } }).data.error).toBeDefined()
   })
@@ -92,9 +94,10 @@ describe('commitSurfaceCompaction', () => {
     const ctx = createContext()
     const session = conversationSession(1)
     // Build one step with a tool call and result.
-    const callId = CallId('call-1')
+    const callId = ToolCallId('call-1')
     session.append('step/start', { turn: 1, step: 2 })
     session.append('assistant/message', {
+      stream: [],
       turn: 1,
       step: 2,
       message: createAssistantMessage({
@@ -112,7 +115,7 @@ describe('commitSurfaceCompaction', () => {
       step: 2,
       message: createToolResultMessage({
         callId,
-        content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text: 'file body' }] }],
+        content: [{ type: 'text', text: 'file body' }],
         isError: false,
       }),
     }, { surfaceOp: 'append' })
@@ -164,7 +167,7 @@ describe('commitSurfaceCompaction', () => {
       controller.signal,
     )).rejects.toThrow()
     // Nothing was appended for the aborted request.
-    expect(session.events.at(-1)!.type).not.toBe('compaction/start')
+    expect(session.snapshotEvents().at(-1)!.type).not.toBe('compaction/start')
   })
 
   it('rejects standalone compaction while a turn is open', async () => {
@@ -184,9 +187,9 @@ describe('commitSurfaceCompaction', () => {
   it('treats a turn opened before the latest end-seed as closed', () => {
     const session = conversationSession(4)
     session.append('session/end-seed', {})
-    const state = inspectCompactionEntryState(session.events)
+    const state = inspectCompactionEntryState(session.snapshotEvents())
     expect(state.openTurn).toBeNull()
-    expect(state.latestEndSeedSeq).toBe(session.events.at(-1)!.seq)
+    expect(state.latestEndSeedSeq).toBe(session.snapshotEvents().at(-1)!.seq)
   })
 
   it('rejects in-turn compaction without an open turn', async () => {
@@ -207,6 +210,25 @@ describe('commitSurfaceCompaction', () => {
     const ctx = createContext()
     const session = conversationSession(4)
     const nodes = session.surface.nodes
+    const quality: import('../src/types.ts').QualityReport = {
+      gate: 'rouge-recall-v2',
+      passed: true,
+      blocking: true,
+      layer: 'pass',
+      metrics: {
+        summaryChars: 220,
+        retentionPct: 8,
+        rouge1F1: 0.42,
+        top20Recall: 0.9,
+        numericRecall: 0.75,
+        top20LongNumericRecall: 0.5,
+        layer1MinChars: 200,
+        layer1MinRetentionPct: 1.0,
+        layer2MaxRougeF1: 0.05,
+        layer2MaxTop20Recall: 0.2,
+        layer2MaxNumericRecall: 0.2,
+      },
+    }
     const result = await commitSurfaceCompaction(
       { meter: ctx.tokenMeter },
       session,
@@ -217,14 +239,121 @@ describe('commitSurfaceCompaction', () => {
         summary: SUMMARY,
         provider: MODEL,
         model: MODEL,
-        quality: { gate: 'rouge-recall-v1', passed: true, blocking: true, layer: 'pass' },
+        quality,
       },
       { owner: 'current-turn', stability: 'whole-surface' },
     )
-    // The quality outcome is carried in the returned result, not a log
-    // record (no custom event vocabulary).
-    const record = eventOf(session.events, result.summarySeq + 2, 'compaction/end')
-    expect(record.seq).toBe(result.endSeq)
+    // The per-fold quality record rides the bracket's replacement event: no
+    // custom event vocabulary, just provenance fields on the checkpoint
+    // message source, durable in the session log.
+    const events = session.snapshotEvents()
+    const replacement = eventOf(events, result.summarySeq + 1, 'user/message')
+    expect(isCompactCheckpointSource(replacement.data.source)).toBe(true)
+    expect(replacement.data.source).toMatchObject({
+      kind: 'compact-checkpoint',
+      compactionId: result.compactionId,
+      quality,
+    })
+  })
+
+  it('writes the quality record for fallback summaries too', async () => {
+    const ctx = createContext()
+    const session = conversationSession(4)
+    const nodes = session.surface.nodes
+    const quality: import('../src/types.ts').QualityReport = {
+      gate: 'rouge-recall-v2',
+      passed: false,
+      blocking: true,
+      layer: 2,
+      metrics: {
+        summaryChars: 220,
+        retentionPct: 8,
+        rouge1F1: 0.01,
+        top20Recall: 0.0,
+        numericRecall: 0.0,
+        top20LongNumericRecall: 0.0,
+        layer1MinChars: 200,
+        layer1MinRetentionPct: 1.0,
+        layer2MaxRougeF1: 0.05,
+        layer2MaxTop20Recall: 0.2,
+        layer2MaxNumericRecall: 0.2,
+      },
+    }
+    const result = await commitSurfaceCompaction(
+      { meter: ctx.tokenMeter },
+      session,
+      nodes[0]!,
+      nodes[1]!,
+      {
+        kind: 'llm',
+        summary: [{ type: 'text', text: 'fallback summary' }],
+        provider: MODEL,
+        model: MODEL,
+        quality,
+      },
+      { owner: 'current-turn', stability: 'whole-surface' },
+    )
+    // Record-only provenance (issue #3): the fallback's measured report
+    // rides the same checkpoint source field as a model-written fold.
+    const events = session.snapshotEvents()
+    const replacement = eventOf(events, result.summarySeq + 1, 'user/message')
+    expect(replacement.data.source).toMatchObject({ quality })
+  })
+
+  it('keeps the quality record across the persistence round trip', async () => {
+    const ctx = createContext()
+    const session = conversationSession(4)
+    const nodes = session.surface.nodes
+    const quality: import('../src/types.ts').QualityReport = {
+      gate: 'rouge-recall-v2',
+      passed: true,
+      blocking: true,
+      layer: 'pass',
+      metrics: {
+        summaryChars: 220,
+        retentionPct: 8,
+        rouge1F1: 0.42,
+        top20Recall: 0.9,
+        numericRecall: 0.75,
+        top20LongNumericRecall: 0.5,
+        layer1MinChars: 200,
+        layer1MinRetentionPct: 1.0,
+        layer2MaxRougeF1: 0.05,
+        layer2MaxTop20Recall: 0.2,
+        layer2MaxNumericRecall: 0.2,
+      },
+    }
+    const result = await commitSurfaceCompaction(
+      { meter: ctx.tokenMeter },
+      session,
+      nodes[0]!,
+      nodes[1]!,
+      {
+        kind: 'model',
+        summary: SUMMARY,
+        provider: MODEL,
+        model: MODEL,
+        quality,
+      },
+      { owner: 'current-turn', stability: 'whole-surface' },
+    )
+    // Storage boundary: detach → JSONL line → parse → validated replay, the
+    // same path a restart or an offline log reader takes. If any layer strips
+    // the plugin provenance fields, the record is lost on disk.
+    const reloaded = Session.create(
+      SessionId('reloaded'),
+      session.snapshotEvents().map(
+        (event) => JSON.parse(JSON.stringify(snapshotSessionEvent(event))) as SessionEvent,
+      ),
+    )
+    const checkpoint = reloaded.deriveMessages()
+      .find((message) => isCompactCheckpointSource(message.source))
+    expect(checkpoint).toBeDefined()
+    expect(checkpoint!.source).toMatchObject({
+      kind: 'compact-checkpoint',
+      compactionId: result.compactionId,
+      quality,
+    })
   })
 })
 
@@ -253,7 +382,7 @@ describe('selectCompactableRange', () => {
     const range = selectCompactableRange(session, ctx.tokenMeter.measure(session), 0, new Set([nodes[0]!]))
     expect(range).not.toBeNull()
     expect(range!.start).toBe(nodes[1]!)
-    expect(nodes.indexOf(range!.start)).toBe(1)
+    expect(nodes.indexOf(SessionSeq(range!.start))).toBe(1)
   })
 })
 
@@ -262,7 +391,7 @@ describe('toolNameIndex cache', () => {
     const session = conversationSession(2)
     // Populate the cache BEFORE the tool turn arrives.
     void toolNameIndex(session)
-    const callId = CallId('late-call')
+    const callId = ToolCallId('late-call')
     const turn = 3
     session.append('turn/start', { turn })
     session.append('user/message', createUserMessage({
@@ -271,6 +400,7 @@ describe('toolNameIndex cache', () => {
     }), { surfaceOp: 'append' })
     session.append('step/start', { turn, step: 1 })
     const callSeq = session.append('assistant/message', {
+      stream: [],
       turn,
       step: 1,
       message: createAssistantMessage({
@@ -283,7 +413,7 @@ describe('toolNameIndex cache', () => {
       step: 1,
       message: createToolResultMessage({
         callId,
-        content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text: 'result' }] }],
+        content: [{ type: 'text', text: 'result' }],
         isError: false,
       }),
     }, { surfaceOp: 'append' }).seq
@@ -296,11 +426,11 @@ describe('toolNameIndex cache', () => {
     const session = conversationSession(2)
     const nudge = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '[context-management] nudge' }],
-      source: { kind: 'plugin', plugin: 'dsh-asc', purpose: 'nudge' },
+      source: nudgeSource(),
     }), { surfaceOp: 'append' }).seq
     const restored = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'replayed transcript' }],
-      source: { kind: 'plugin', plugin: 'dsh-asc', op: 'decompress', compactionId: 'cp-1' },
+      source: restoredSource(CompactionId('cp-1')),
     }), { surfaceOp: 'append' }).seq
     const checkpoint = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: '<compacted-summary>summary</compacted-summary>' }],

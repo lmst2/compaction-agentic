@@ -23,7 +23,8 @@ import type {
   CompactionTrigger,
   ManualCompactAgentContext,
 } from '@deepseek-ai/dsh-compaction'
-import { assertNever, CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import { CompactionId, isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import type { Agent, PreStepDecision, RequestErrorAction } from '@deepseek-ai/dsh-agent'
@@ -39,6 +40,7 @@ import {
   frameSummary,
   regionMessages,
   selectCompactableRange,
+  sessionSystemPrompt,
   type CommitResult,
 } from './region.ts'
 import { summarizeWithLlm } from './fallback.ts'
@@ -60,7 +62,8 @@ import {
   validateSurfaceRange,
 } from '../policy/protected.ts'
 import { nodeKindOf, tierSnapshot, tierTokenUsage } from './tier.ts'
-import { buildRestoredContent, nudgeSource, overflowNoticeSource, PLUGIN_NAME, resolveRestoreTargets, restoreTargets } from './restore.ts'
+import { buildRestoredContent, nudgeSource, overflowNoticeSource, resolveRestoreTargets, restoreTargets } from './restore.ts'
+import { requestOnlySource } from '../events.ts'
 import { blockText, serializeMessages, textPreview } from '../utils/text.ts'
 import type {
   CompressionFailure,
@@ -105,6 +108,11 @@ function routedTarget(session: Session): { provider: string; model: string } | u
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Seq → metered tokens for one measurement, so per-node lookups stay O(1). */
+function nodeTokensBySeq(measurement: TokenMeasurement): Map<number, number> {
+  return new Map<number, number>(measurement.nodes.map(node => [node.seq, node.tokens]))
 }
 
 /**
@@ -160,6 +168,7 @@ function engineConfigSchema(): z<AgenticCompactionConfig> {
       layer1MinRetentionPct: ratioSchema,
       layer2MaxRougeF1: ratioSchema,
       layer2MaxTop20Recall: ratioSchema,
+      layer2MaxNumericRecall: ratioSchema,
       distillationMinChars: countSchema,
       distillationMinRetentionPct: ratioSchema,
       noiseUniqueRatio: ratioSchema,
@@ -181,6 +190,24 @@ function engineConfigSchema(): z<AgenticCompactionConfig> {
     decompress: z.object({
       maxTokens: maxTokensSchema,
       maxBlocks: maxTokensSchema,
+    }),
+    projection: z.object({
+      enabled: z.boolean(),
+      thresholdTokens: maxTokensSchema,
+      excludeTools: z.array(z.string()),
+      disabledReducers: z.array(z.union([
+        z.const('json'),
+        z.const('diff'),
+        z.const('code'),
+        z.const('test'),
+        z.const('search'),
+        z.const('log'),
+        z.const('cli-output'),
+      ])),
+    }),
+    analytics: z.object({
+      enabled: z.boolean(),
+      regretSeqWindow: maxTokensSchema,
     }),
   })
 }
@@ -487,7 +514,13 @@ export class AgenticCompactionEngine extends CompactionEngine {
       throw new Error(`context_compress accepts at most ${MAX_RANGES_PER_CALL} ranges per call`)
     }
     const failures: CompressionFailure[] = []
-    const plans: { range: ModelCompressionRange; selection: ReturnType<typeof validateSurfaceRange>; requested?: { startSeq: number; endSeq: number } }[] = []
+    const plans: {
+      /** Position of the entry in the request, reported on a commit failure. */
+      index: number
+      range: ModelCompressionRange
+      selection: ReturnType<typeof validateSurfaceRange>
+      requested?: { startSeq: number; endSeq: number }
+    }[] = []
     for (const [index, range] of ranges.entries()) {
       try {
         let selection: ReturnType<typeof validateSurfaceRange>
@@ -511,6 +544,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
           throw new Error('summary must be a non-empty string')
         }
         plans.push({
+          index,
           range,
           selection,
           ...selection.start !== range.startSeq || selection.end !== range.endSeq
@@ -572,7 +606,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
 
     const target = routedTarget(session)
     const compressed: CompressionOutcome[] = []
-    for (const [index, plan] of plans.entries()) {
+    for (const plan of plans) {
       signal?.throwIfAborted()
       try {
         const report = gateReports.get(plan.selection.start)
@@ -607,7 +641,9 @@ export class AgenticCompactionEngine extends CompactionEngine {
         })
         this.applyPostCompressionBaseline(session, outcome.tier)
       } catch (error: unknown) {
-        failures.push({ index, reason: errorMessage(error) })
+        // Report the entry's position in the request, not in the plan list:
+        // entries rejected during validation never became plans.
+        failures.push({ index: plan.index, reason: errorMessage(error) })
       }
     }
     return { compressed, failures }
@@ -668,23 +704,23 @@ export class AgenticCompactionEngine extends CompactionEngine {
       }
       const restored: DecompressTarget[] = []
       const skipped: string[] = [...unknown]
-      let budgetUsed = 0
+      // Relative paths resolve against the session's working directory, as
+      // every filesystem tool resolves them, not the host process cwd.
+      const cwd = this.sessionWorkingDirectory(session)
+      // No restore-token budget here: a written transcript never enters the
+      // context window, which is exactly why toFile exists for restores too
+      // large to bring back in place. `maxBlocks` still bounds the call.
       for (const [index, t] of targets.entries()) {
         const { restoredSeqs, text, tokens, chars } = buildRestoredContent(session, t, target.full === true, this.ctx.tokenMeter)
         if (text.length === 0 || restoredSeqs.length === 0) {
           skipped.push(`${t.compactionId} (no restorable message content)`)
           continue
         }
-        if (budgetUsed + tokens > this.config.decompress.maxTokens) {
-          skipped.push(
-            `${t.compactionId} (${tokens} tokens; combined ${budgetUsed + tokens} exceeds `
-            + `the ${this.config.decompress.maxTokens}-token restore budget)`,
-          )
-          continue
-        }
-        budgetUsed += tokens
         const path = uniqueToFilePath(target.toFile, index, targets.length)
-        const resolved = await fs.resolve(path)
+        const resolved = await fs.resolve(path, {
+          ...cwd === undefined ? {} : { cwd },
+          ...signal === undefined ? {} : { signal },
+        })
         await fs.writeText(resolved, text, undefined, signal)
         // Report the target the fs provider actually wrote: remote/sandboxed
         // backends may normalize or remap the requested path.
@@ -741,7 +777,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
   }>> {
     const session = agent.session
     const summaryByCompactionId = new Map<string, SessionEvent<'compaction/summary'>>()
-    for (const event of session.events) {
+    for (const event of session.snapshotEvents()) {
       if (event.type === 'compaction/summary') {
         summaryByCompactionId.set(event.data.compactionId, event)
       }
@@ -789,7 +825,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
     // them from the full log instead of only the current surface.
     const tiers = tierSnapshot(session)
     const byCompactionId = new Map<string, number>()
-    for (const event of session.events) {
+    for (const event of session.snapshotEvents()) {
       if (event.type !== 'user/message') continue
       const source = event.data.source as MessageSource & { compactionId?: string }
       // Restored transcripts also carry compactionId; only checkpoint
@@ -841,7 +877,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
 
     const summaryByCompactionId = new Map<string, SessionEvent<'compaction/summary'>>()
     const summarySeqs: Array<{ compactionId: string; seq: number; author: 'model' | 'fallback' }> = []
-    for (const event of session.events) {
+    for (const event of session.snapshotEvents()) {
       if (event.type === 'compaction/summary') {
         summaryByCompactionId.set(event.data.compactionId, event)
         // The upstream flag marks a call through the LLM seam: model-written
@@ -893,8 +929,9 @@ export class AgenticCompactionEngine extends CompactionEngine {
     const protectedSeqs = session.surface.nodes.filter(seq => protectedSet.has(seq))
 
     const recentStart = Math.max(0, session.surface.nodes.length - STATUS_RECENT_NODES)
+    const tokensBySeq = nodeTokensBySeq(measurement)
     const recentNodes = session.surface.nodes.slice(-STATUS_RECENT_NODES).map((seq, offset) => (
-      this.surfaceNodePreview(session, measurement, tiers, seq, recentStart + offset, protectedSet.has(seq))
+      this.surfaceNodePreview(session, tokensBySeq, tiers, seq, recentStart + offset, protectedSet.has(seq))
     ))
 
     const lastCompression = summarySeqs.sort((left, right) => left.seq - right.seq).at(-1)
@@ -942,7 +979,16 @@ export class AgenticCompactionEngine extends CompactionEngine {
     const contextWindow = await this.contextWindowOfAsync(session)
     // Each pre-step evaluation advances the step counter before deciding.
     const stepped = { ...state, stepsSinceBaseline: state.stepsSinceBaseline + 1 }
-    const decision = decideNudge({ session, measurement, config: this.config, contextWindow, state: stepped })
+    // The routed model's own thresholdRatio moves the pressure band.
+    const target = routedTarget(session)
+    const decision = decideNudge({
+      session,
+      measurement,
+      config: this.config,
+      contextWindow,
+      state: stepped,
+      ...target === undefined ? {} : { thresholdRatio: resolveTargetPolicy(this.config, target).thresholdRatio },
+    })
     if (decision.kind === 'none') {
       this.nudgeStates.set(session, stepped)
       return
@@ -1024,12 +1070,19 @@ export class AgenticCompactionEngine extends CompactionEngine {
       throw new Error(rangeIneligibilityMessage(ineligibility))
     }
     const header = session.requestHeader()
+    const system = sessionSystemPrompt(session, start)
     const input = {
-      ...header?.system === undefined ? {} : { system: header.system },
+      ...system === undefined ? {} : { system },
       ...header?.tools === undefined ? {} : { tools: header.tools },
       messages: regionMessages(session, selection.shadowedSeqs),
     }
     const result = await summarizeWithLlm(this.ctx, this.config, input, agent, signal)
+    // Record-only for the fallback (issue #3): the last-resort path never
+    // blocks on quality, but its summaries are measured with the same
+    // instrument as model-written folds and the report rides the checkpoint
+    // source, so the corpus sees fallback quality instead of an ungated hole.
+    const summaryText = result.summary.map(block => blockText(block)).join('\n')
+    const quality = this.evaluateSummary(session, selection.shadowedSeqs, summaryText, undefined)
     const committed = await commitSurfaceCompaction(
       { meter: this.ctx.tokenMeter },
       session,
@@ -1043,6 +1096,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
         maxTokens: result.maxTokens,
         rawOutput: result.rawOutput,
         ...result.usage === undefined ? {} : { usage: result.usage },
+        quality,
       },
       {
         owner: options.owner,
@@ -1056,13 +1110,20 @@ export class AgenticCompactionEngine extends CompactionEngine {
     )
     // Tell the model what happened: an automatic compaction replaced history
     // it may not have chosen to compress. The notice is a plugin-sourced user
-    // message, so it is durable, model-visible, and replayable.
+    // message, so it is durable, model-visible, and replayable. A failing
+    // measurement is named in the notice so the model can restate essential
+    // values it knows the summary dropped — record-only, never a block.
+    const qualityNote = quality.passed
+      ? ''
+      : ` Summary quality measured below floors (${
+        quality.metrics === undefined ? (quality.note ?? 'unknown reason') : qualityGateDetail(quality.metrics)
+      }); restate essential values now if needed.`
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text:
         `[context-management] System compacted seqs ${committed.shadowedRange.start}..`
         + `${committed.shadowedRange.end} (~${committed.shadowedTokenCount} tokens) `
         + 'after a context-overflow or manual compaction. Use context_decompress '
-        + 'to restore the original content if needed.' }],
+        + 'to restore the original content if needed.' + qualityNote }],
       source: overflowNoticeSource(),
     }), { surfaceOp: 'append' })
     this.applyPostCompressionBaseline(session, committed.tier)
@@ -1074,18 +1135,29 @@ export class AgenticCompactionEngine extends CompactionEngine {
     session: Session,
     plan: { range: ModelCompressionRange; selection: ReturnType<typeof validateSurfaceRange> },
   ): QualityReport {
-    const originalText = serializeMessages(regionMessages(session, plan.selection.shadowedSeqs))
-    const measurement = this.ctx.tokenMeter.measure(session)
-    const shadowedTokens = plan.selection.shadowedSeqs.reduce((sum, seq) => {
-      const node = measurement.nodes.find(candidate => candidate.seq === seq)
-      return sum + (node?.tokens ?? 0)
-    }, 0)
+    return this.evaluateSummary(session, plan.selection.shadowedSeqs, plan.range.summary, plan.range.topic)
+  }
+
+  /**
+   * Measure one summary with the quality gate. Shared by the model path
+   * (blocking) and the fallback path (record-only), so both authorship
+   * kinds carry the same per-signal metrics on their checkpoint source.
+   */
+  private evaluateSummary(
+    session: Session,
+    shadowedSeqs: readonly number[],
+    summaryText: string,
+    topic: string | undefined,
+  ): QualityReport {
+    const originalText = serializeMessages(regionMessages(session, shadowedSeqs))
+    const tokensBySeq = nodeTokensBySeq(this.ctx.tokenMeter.measure(session))
+    const shadowedTokens = shadowedSeqs.reduce((sum, seq) => sum + (tokensBySeq.get(seq) ?? 0), 0)
     const summaryMessage = createUserMessage({
       content: frameSummary([
-        ...plan.range.topic === undefined ? [] : [{ type: 'text' as const, text: `## Topic: ${plan.range.topic}` }],
-        { type: 'text', text: plan.range.summary },
+        ...topic === undefined ? [] : [{ type: 'text' as const, text: `## Topic: ${topic}` }],
+        { type: 'text', text: summaryText },
       ], CompactionId(QUALITY_GATE_COMPACTION_ID)),
-      source: { kind: 'plugin', plugin: PLUGIN_NAME },
+      source: requestOnlySource(),
     })
     // Distillation is a deliberate lossy transform of already-summarized
     // content: apply the tier-1 floors only to raw capture. Tier >= 2
@@ -1093,7 +1165,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
     // keyword-coverage layer is waived because the rules for that tier
     // require dropping lower-level process vocabulary.
     const tiers = tierSnapshot(session)
-    const resultingTier = 1 + plan.selection.shadowedSeqs.reduce((maxTier, seq) => {
+    const resultingTier = 1 + shadowedSeqs.reduce((maxTier, seq) => {
       const tier = tiers.tierBySeq.get(seq) ?? 0
       return Math.max(maxTier, tier)
     }, 0)
@@ -1104,19 +1176,37 @@ export class AgenticCompactionEngine extends CompactionEngine {
         layer1MinRetentionPct: this.config.qualityGate.distillationMinRetentionPct,
         layer2MaxRougeF1: 0,
         layer2MaxTop20Recall: 0,
+        layer2MaxNumericRecall: 0,
       }
       : this.config.qualityGate
     return evaluateQuality(
       {
         originalText,
         shadowedTokens,
-        summaryText: plan.range.summary,
+        summaryText,
         // The gate must price what the commit will actually land: the framed
         // checkpoint node, not the raw summary message.
         summaryTokens: this.ctx.tokenMeter.estimateMessage(summaryMessage),
       },
       gateConfig,
     )
+  }
+
+  /**
+   * The session's committed working directory: the optional
+   * working-directory service when mounted, else the session's creation cwd.
+   */
+  private sessionWorkingDirectory(session: Session): string | undefined {
+    const service = this.ctx.get('workingDirectory') as { get?: (session: Session) => string } | null | undefined
+    if (typeof service?.get === 'function') {
+      try {
+        return service.get(session)
+      } catch {
+        // A session unknown to the service still has its creation cwd; the
+        // fs provider reports the path it actually wrote either way.
+      }
+    }
+    return session.header.cwd
   }
 
   /** Current protected surface seqs under the resolved policy. */
@@ -1206,15 +1296,14 @@ export class AgenticCompactionEngine extends CompactionEngine {
   /** One recent-node preview line. */
   private surfaceNodePreview(
     session: Session,
-    measurement: TokenMeasurement,
+    tokensBySeq: ReadonlyMap<number, number>,
     tiers: ReturnType<typeof tierSnapshot>,
     seq: number,
     position: number,
     protectedNode: boolean,
   ): SurfaceNodePreview {
     const kind = nodeKindOf(session, seq)
-    const node = measurement.nodes.find(candidate => candidate.seq === seq)
-    const event = session.events[seq]
+    const event = session.snapshotEvents()[seq]
     let preview = ''
     if (event !== undefined) {
       const message = session.deriveEventMessage(event)
@@ -1229,7 +1318,7 @@ export class AgenticCompactionEngine extends CompactionEngine {
       seq,
       position,
       kind,
-      tokens: node?.tokens ?? 0,
+      tokens: tokensBySeq.get(seq) ?? 0,
       tier: tiers.tierBySeq.get(seq) ?? 0,
       protected: protectedNode,
       preview,
@@ -1256,7 +1345,9 @@ function rangeIneligibilityMessage(
 /**
  * Render the measured gate metrics into the rejection detail so the model
  * can see exactly why the summary failed and what to fix: too short, too
- * little retention, or missing key terms.
+ * little retention, or missing key terms and exact numbers. When the
+ * fragment-free numeric reading is low too, it is named as well — the
+ * value-survival signal the thread measured as the gate's blind spot.
  * @param metrics - the measured values and thresholds.
  * @returns a compact human-readable failure detail.
  */
@@ -1269,11 +1360,17 @@ function qualityGateDetail(metrics: QualityMetrics): string {
     parts.push(`retention ${metrics.retentionPct.toFixed(2)}% < ${metrics.layer1MinRetentionPct}% floor`)
   }
   if (metrics.rouge1F1 < metrics.layer2MaxRougeF1
-    && metrics.top20Recall < metrics.layer2MaxTop20Recall) {
+    && metrics.top20Recall < metrics.layer2MaxTop20Recall
+    && metrics.numericRecall < metrics.layer2MaxNumericRecall) {
     parts.push(
       `ROUGE-1 ${metrics.rouge1F1.toFixed(3)} < ${metrics.layer2MaxRougeF1} `
       + `and recall ${metrics.top20Recall.toFixed(2)} < ${metrics.layer2MaxTop20Recall} `
-      + '(key terms missing)',
+      + `and numeric recall ${metrics.numericRecall.toFixed(2)} < ${metrics.layer2MaxNumericRecall} `
+      + '(key terms and exact numbers missing)'
+      + (metrics.top20LongNumericRecall < metrics.layer2MaxNumericRecall
+        ? `; long numeric recall ${metrics.top20LongNumericRecall.toFixed(2)} `
+          + '(frequent 3+ digit values dropped)'
+        : ''),
     )
   }
   return parts.join('; ') || 'summary below quality floors'
